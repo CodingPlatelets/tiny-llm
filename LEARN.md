@@ -2,18 +2,6 @@
 
 记录我在 tiny-llm 课程里的学习过程：踩过的坑、想清楚的问题、每天跑通的测试。
 
-## 2026-10-08 — 外置环境迁移与当前进度核验
-
-这是环境与代码状态核验，没有代写课程实现，也没有补记未观察到的学习推导。
-
-- 已读取原 Codex 学习聊天 `01a08754-7619-7521-a39a-5c3c3235d295`。聊天当时停在 Week 1 Day 3 Task 3；当前代码已包含注意力层、MLP、TransformerBlock、Embedding 和 Week 1 模型实现，不能再按旧聊天重做 Day 3。
-- 当前本地与 origin HEAD 一致：`4bc3ef71bb1c27266b4d1e4a0584d34eba1ee467`，提交说明 `week1 day5`。
-- 使用外置 Python 3.12.10 与 PDM，在 macOS 主机核验 CPU / Metal GPU 基础运算通过。
-- `HF_HUB_OFFLINE=1 scripts/external-run pdm run test --week 1 --day 5`：**12 passed、4 skipped**。其中 TransformerBlock 的 CPU/GPU、f32/f16、因果/非因果组合均通过；0.6B Embedding 和模型比较通过。1.7B/4B 未下载而跳过。本次没有重新运行 Day 1–4 的全部测试。
-- **下一步：Week 1 Day 6 Task 1，`src/tiny_llm/generate.py` 中的 `simple_generate`。** 当前内部 `_step` 仍为 `pass`，生成流程未实现。阅读 `book/src/week1-06-generate-response.md`，按原有引导方式继续。
-- Apple container 1.5.0 的安装、镜像、内核、容器和卷数据存于移动硬盘上的独立 APFS 稀疏映像。Linux 容器 `tiny-llm` 共享现有项目和模型缓存；MLX 的 Metal 运算继续在 macOS 主机执行。
-- 迁移、启动和拔盘说明见 `docs/external-environment.md`；原聊天导出见 Git 忽略的 `.tiny-llm/original-thread.json`。
-
 ---
 
 ## 2026-08-17 — 项目调研与环境搭建
@@ -65,3 +53,96 @@
 结果：`pdm run test --week 1 --day 1 -- -k task_2` → 8 passed；`pdm run test --week 1 --day 1`（全天）→ **36 passed**。
 
 **这一天最大的收获：** 形状不对的 bug 往往不会报错（`reshape(-1, ...)`、维度换位都能"跑起来"），但结果是错的——写完一步一定要在脑子里把 tensor 的形状显式过一遍，而不是只看代码能不能执行。
+
+---
+
+## 2026-08-21 & 2026-09-03 — Week 1 Day 2: Positional Encodings and RoPE（基于 Git 提交补录）
+
+> 本节根据提交 `2fd372a`、`c2bd0b8` 与 `src/tiny_llm/positional_encoding.py` 源码补录，不编造未记录的交互式调试细节；测试结果由 2026-11-16 实测确认。
+
+- **提交记录：**
+  - `2fd372a`（2026-08-21，`d2`）：完成 `RoPE.__init__` 与初版 `RoPE.__call__`。
+  - `c2bd0b8`（2026-09-03，`week1 day2`）：补充 `self.traditional` 分支，修正非传统（前后半切分）RoPE 实现。
+- **实现要点（`src/tiny_llm/positional_encoding.py`）：**
+  - `RoPE.__init__`：用 `mx.arange(0, self.dims // 2)`（对应 `torch.arange`，注意 MLX 默认整数类型为 `int32` 而 PyTorch 为 `int64`）计算逆频率 `theta = self.base ** (-2 * i / self.dims)`，再与位置索引 `m = mx.arange(0, self.max_seq_len)` 做广播外积 `angle = m[:, None] * theta[None, :]`，预计算 `self.sin` 和 `self.cos`（`mx.sin` / `mx.cos` 对应 `torch.sin` / `torch.cos`）。
+  - `RoPE.__call__` 的两次演进：初版 `2fd372a` 仅处理相邻元素配对（`reshape(..., self.dims // 2, 2)`）；`c2bd0b8` 将 `cos_offset` / `sin_offset` reshape 为 `(1, L, 1, D // 2)`，并区分两种配对方式：
+    - `traditional=True`：reshape 为 `(N, L, H, D // 2, 2)` 取偶/奇位 `x[..., 0]`、`x[..., 1]`，旋转后用 `mx.stack([out0, out1], axis=-1).reshape(N, L, H, D)`（对应 `torch.stack(..., dim=-1)`，参数名从 `dim` 变为 `axis`）。
+    - `traditional=False`：按前后半切分 `x[..., :self.dims // 2]` 与 `x[..., self.dims // 2:]`，旋转后用 `mx.concatenate([out0, out1], axis=-1)`（对应 `torch.cat(..., dim=-1)`）拼接。
+- **实测结果（2026-11-16）：** `scripts/external-run pdm run test --week 1 --day 2` → **16 passed**（f32/f16 × cpu/gpu × with_offset/without_offset × traditional/non_traditional）。
+
+---
+
+## 2026-09-03 & 2026-09-11 — Week 1 Day 3: Grouped-Query Attention（基于 Git 提交补录）
+
+> 本节根据提交 `9e31394`、`1d2a4d6`（及后续 `4bc3ef7` 的 norm 替换）与对应源码补录，不编造未记录的交互式调试细节；测试结果由 2026-11-16 实测确认。
+
+- **提交记录：**
+  - `9e31394`（2026-09-03，`casual`）：实现 `causal_mask` 与 `scaled_dot_product_attention_grouped`。
+  - `1d2a4d6`（2026-09-11，`week1.3`）：实现 `Qwen3MultiHeadAttention`（同时在 `AGENTS.md` 补充了学习工作流约定）。
+- **实现要点（`src/tiny_llm/attention.py`、`src/tiny_llm/qwen3_week1.py`）：**
+  - **Task 1 & 2（`attention.py`）：**
+    - `causal_mask(L, S, dtype)`：构造 `row = mx.arange(0, L)` 与 `col = mx.arange(0, S)`，按 `col[None, :] <= row[:, None] + S - L` 配合 `mx.where(..., mx.array(0, dtype=dtype), mx.array(-mx.inf, dtype=dtype))` 生成掩码（三参数 `mx.where` 对应 `torch.where(cond, x, y)`，但 `mx.where` 不支持 `torch.where(cond)` 单参数返回非零索引；`mx.array` 对应 `torch.tensor`）。
+    - `scaled_dot_product_attention_grouped`：令 `n_repeats = Hq // H`，将 `query` reshape 为 `(*batch, H, n_repeats, L, D)`、`key` / `value` reshape 为 `(*batch, H, 1, S, D)` 借助广播实现 GQA；`real_scale = 1.0 / mx.sqrt(D) if scale is None else scale`（`mx.sqrt` 可直接接收 Python `int`，而 `torch.sqrt` 要求传入 `Tensor`）；同时支持 `mask == 'causal'` 与显式 mask 张量，输出还原为 `(*batch_shap, Hq, L, D)`。
+  - **Task 3（`qwen3_week1.py`）：**
+    - `Qwen3MultiHeadAttention`：将输入 `x` 经 `wq` / `wk` / `wv` 投影并拆头为 `(..., Hq/H, D)`，对 `q` / `k` 逐头做 RMSNorm（`1d2a4d6` 中最初调用 `mx.fast.rms_norm`，对应 `torch.nn.functional.rms_norm`；后在 Day 5 提交 `4bc3ef7` 中替换为自实现的 `RMSNorm`），应用 `RoPE(..., offset=slice(0, x.shape[-2]))` 并转为 `mx.float32`，用 `mx.swapaxes(..., -3, -2)`（对应 `torch.transpose`）交换序列维与头维后调用 `scaled_dot_product_attention_grouped`，再转回原 dtype 经 `wo` 输出。
+- **实测结果（2026-11-16）：** `scripts/external-run pdm run test --week 1 --day 3` → **60 passed**。
+
+---
+
+## 2026-09-11 & 2026-09-12 — Week 1 Day 4: RMSNorm and MLP（基于 Git 提交补录）
+
+> 本节根据提交 `dd55157`、`a9931e4` 与对应源码补录，不编造未记录的交互式调试细节；测试结果由 2026-11-16 实测确认。
+
+- **提交记录：**
+  - `dd55157`（2026-09-11，`layer_norm slow`）：实现 `RMSNorm`。
+  - `a9931e4`（2026-09-12，`day 4`）：实现 `silu` 与 `Qwen3MLP`。
+- **实现要点（`src/tiny_llm/layer_norm.py`、`src/tiny_llm/basics.py`、`src/tiny_llm/qwen3_week1.py`）：**
+  - **Task 1（`RMSNorm`）：** 记录 `original_type = x.dtype` 并升精度为 `mx.float32`，计算 `mean = mx.mean(x**2, axis=-1, keepdims=True)`（对应 `torch.mean(x**2, dim=-1, keepdim=True)`，参数名从 `dim`/`keepdim` 变为 `axis`/`keepdims`）和 `sq = mx.sqrt(mean + self.eps)`，归一化后转回 `original_type` 再乘 `self.weight`。
+  - **Task 2（`silu` 与 `Qwen3MLP`）：** `silu(x)` 使用 `z = mx.exp(-mx.abs(x))` 与 `x * mx.where(x >= 0, 1/(1+z), z/(1+z))` 分段计算（`mx.exp`/`mx.abs` 对应 `torch.exp`/`torch.abs`），避免大负数下 `exp(-x)` 溢出；`Qwen3MLP` 按 SwiGLU 结构计算 `linear(silu(linear(x, self.gate)) * linear(x, self.up), self.down)`。
+- **实测结果（2026-11-16）：** `scripts/external-run pdm run test --week 1 --day 4` → **24 passed**（包含 `RMSNorm` 升精度验证、f32/f16/bf16 `silu` 以及小/大维度/单 token `Qwen3MLP`）。
+
+---
+
+## 2026-09-13 — Week 1 Day 5: The Qwen3 Model（基于 Git 提交补录）
+
+> 本节根据提交 `4bc3ef7` 与对应源码补录，不编造未记录的交互式调试细节；测试结果由 2026-11-16 实测确认。
+
+- **提交记录：** `4bc3ef7`（2026-09-13，`week1 day5`）
+- **实现要点（`src/tiny_llm/embedding.py`、`src/tiny_llm/qwen3_week1.py`）：**
+  - `Embedding`：`__call__` 通过 `self.weight[x]` 按 token ID 查表；`as_linear` 通过 `mx.matmul(x, mx.swapaxes(self.weight, -1, -2))`（对应 `torch.matmul`）复用词嵌入矩阵作输出线性层。
+  - 将 `Qwen3MultiHeadAttention` 中的 `mx.fast.rms_norm` 替换为自实现的 `self.q_rms_norm` 与 `self.k_rms_norm`（`RMSNorm`）。
+  - `Qwen3TransformerBlock`：实现 Pre-Norm 残差结构（`input_rms_norm` → `attention` + 残差 → `post_rms_norm` → `mlp` + 残差）。
+  - `Qwen3ModelWeek1`：通过 `dequantize_linear` 将量化后的嵌入层与各层线性投影反量化加载，`RMSNorm` 权重直接复用原数组；前向依次经过 `embedding`、`num_hidden_layers` 个 `Qwen3TransformerBlock`（传入 `mask='causal'`）与末层 `self.norm`，再按 `tie_word_embeddings` 选择 `self.embedding.as_linear(x)` 或 `linear(x, self.w_lm_head)`。
+- **实测结果（2026-11-16）：** `scripts/external-run pdm run test --week 1 --day 5` → **12 passed, 4 skipped**（跳过项为本地未下载的 `Qwen3-1.7B-MLX-4bit` 与 `Qwen3-4B-MLX-4bit`）。
+
+---
+
+## 2026-10-08 — 外置环境迁移与当前进度核验
+
+这是环境与代码状态核验，没有代写课程实现，也没有补记未观察到的学习推导。
+
+- 已读取原 Codex 学习聊天 `01a08754-7619-7521-a39a-5c3c3235d295`。聊天当时停在 Week 1 Day 3 Task 3；当前代码已包含注意力层、MLP、TransformerBlock、Embedding 和 Week 1 模型实现，不能再按旧聊天重做 Day 3。
+- 当时本地与 origin HEAD 一致：`4bc3ef71bb1c27266b4d1e4a0584d34eba1ee467`，提交说明 `week1 day5`（注：本次环境迁移产生的 `docs/external-environment.md`、`scripts/*`、`.appcontainer/*` 等配置随后在 2026-11-15 与 Day 6 代码一并提交于 `40669f2`）。
+- 使用外置 Python 3.12.10 与 PDM，在 macOS 主机核验 CPU / Metal GPU 基础运算通过。
+- 当时 `HF_HUB_OFFLINE=1 scripts/external-run pdm run test --week 1 --day 5`：**12 passed、4 skipped**。其中 TransformerBlock 的 CPU/GPU、f32/f16、因果/非因果组合均通过；0.6B Embedding 和模型比较通过。1.7B/4B 未下载而跳过。
+- 当时记录的下一步为 Week 1 Day 6 Task 1（`simple_generate`），现已完成（见下节）。
+- Apple container 1.5.0 的安装、镜像、内核、容器和卷数据存于移动硬盘上的独立 APFS 稀疏映像。Linux 容器 `tiny-llm` 共享现有项目和模型缓存；MLX 的 Metal 运算继续在 macOS 主机执行。
+- 迁移、启动和拔盘说明见 `docs/external-environment.md`；原聊天导出见 Git 忽略的 `.tiny-llm/original-thread.json`。
+
+---
+
+## 2026-11-15 & 2026-11-16 — Week 1 Day 6: Generating the Response & Day 1–6 全量验证
+
+- **提交记录：** `40669f2`（2026-11-15，`week1 day6`）
+- **实现要点（`src/tiny_llm/generate.py` 中的 `simple_generate`）：**
+  - 内部 `_step(model, y)`：用 `y[None]` 补上 batch 维 `(1, S)` 送入 `model`，切片取最后一个 token 的 logits `output[:, -1, :]`，通过 `output - mx.logsumexp(output, axis=-1, keepdims=True)` 归一化为对数概率（对应 `torch.logsumexp(output, dim=-1, keepdim=True)`；`mx.logsumexp` 的 `axis` 可省略而 `torch.logsumexp` 必须显式传 `dim`）；当 `sampler` 非空时调用 `sampler(logprobe)`，否则使用 `mx.argmax(logprobe, axis=-1)`（对应 `torch.argmax(..., dim=-1)`）贪心解码。
+  - 外层生成循环：使用 `tokenizer.encode(prompt)` 转成 `mx.array` 先做一次 prefill，随后循环以 `mx.concatenate([seq, x], axis=0)` 拼接新 token 送入下一轮 `_step`（无 KV cache，每步重算全序列），配合 `tokenizer.detokenizer` 的 `reset()` / `add_token()` / `finalize()` 流式打印增量文本，遇到 `x.item() in tokenizer.eos_token_ids` 时结束。
+- **2026-11-16 Day 1–6 全量验证结果（均通过 `scripts/external-run` 在 macOS 主机运行）：**
+  - Day 1：`pdm run test --week 1 --day 1` → **36 passed**
+  - Day 2：`pdm run test --week 1 --day 2` → **16 passed**
+  - Day 3：`pdm run test --week 1 --day 3` → **60 passed**
+  - Day 4：`pdm run test --week 1 --day 4` → **24 passed**
+  - Day 5：`pdm run test --week 1 --day 5` → **12 passed, 4 skipped**（跳过未下载的 `Qwen3-1.7B-MLX-4bit` 与 `Qwen3-4B-MLX-4bit`）
+  - Day 6（无 pytest 单元测试，使用 `main.py` 端到端生成核验）：
+    `pdm run main --solution tiny_llm --loader week1 --model qwen3-0.6b --prompt "Give me a short introduction to large language model"` → **exit code 0**，加载 `Qwen/Qwen3-0.6B-MLX-4bit` 成功流式生成完整且语义连贯的英文介绍。
+- **下一步：** **Week 1 Day 7 Task 1**，阅读 `book/src/week1-07-sampling-prepare.md`，在 `src/tiny_llm/sampler.py` 中实现 `make_sampler`（temperature / top-k / top-p sampling）。
