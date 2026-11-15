@@ -2,6 +2,18 @@
 
 记录我在 tiny-llm 课程里的学习过程：踩过的坑、想清楚的问题、每天跑通的测试。
 
+## 2026-10-08 — 外置环境迁移与当前进度核验
+
+这是环境与代码状态核验，没有代写课程实现，也没有补记未观察到的学习推导。
+
+- 已读取原 Codex 学习聊天 `01a08754-7619-7521-a39a-5c3c3235d295`。聊天当时停在 Week 1 Day 3 Task 3；当前代码已包含注意力层、MLP、TransformerBlock、Embedding 和 Week 1 模型实现，不能再按旧聊天重做 Day 3。
+- 当前本地与 origin HEAD 一致：`4bc3ef71bb1c27266b4d1e4a0584d34eba1ee467`，提交说明 `week1 day5`。
+- 使用外置 Python 3.12.10 与 PDM，在 macOS 主机核验 CPU / Metal GPU 基础运算通过。
+- `HF_HUB_OFFLINE=1 scripts/external-run pdm run test --week 1 --day 5`：**12 passed、4 skipped**。其中 TransformerBlock 的 CPU/GPU、f32/f16、因果/非因果组合均通过；0.6B Embedding 和模型比较通过。1.7B/4B 未下载而跳过。本次没有重新运行 Day 1–4 的全部测试。
+- **下一步：Week 1 Day 6 Task 1，`src/tiny_llm/generate.py` 中的 `simple_generate`。** 当前内部 `_step` 仍为 `pass`，生成流程未实现。阅读 `book/src/week1-06-generate-response.md`，按原有引导方式继续。
+- Apple container 1.5.0 的安装、镜像、内核、容器和卷数据存于移动硬盘上的独立 APFS 稀疏映像。Linux 容器 `tiny-llm` 共享现有项目和模型缓存；MLX 的 Metal 运算继续在 macOS 主机执行。
+- 迁移、启动和拔盘说明见 `docs/external-environment.md`；原聊天导出见 Git 忽略的 `.tiny-llm/original-thread.json`。
+
 ---
 
 ## 2026-08-17 — 项目调研与环境搭建

@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+runtime="$(dirname "$project")/.runtime"
+cli="$runtime/bin/container"
+case "${1:-shell}" in
+  create)
+    "$cli" system start
+    "$cli" create --name tiny-llm --cpus 2 --memory 2G \
+      --volume "$project:/workspace/tiny-llm" \
+      --volume "$(dirname "$project")/hf:/cache/huggingface" \
+      --env HF_HOME=/cache/huggingface --workdir /workspace/tiny-llm \
+      docker.io/library/python:3.12-slim sleep infinity
+    "$cli" start tiny-llm
+    ;;
+  shell) exec "$cli" exec -it tiny-llm /bin/bash ;;
+  stop) exec "$cli" stop tiny-llm ;;
+  start) "$cli" system start; exec "$cli" start tiny-llm ;;
+  *) exec "$cli" exec tiny-llm "$@" ;;
+esac

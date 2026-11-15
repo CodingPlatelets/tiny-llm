@@ -1,8 +1,10 @@
+from typing import Callable
+
 import mlx.core as mx
 from mlx_lm.tokenizer_utils import TokenizerWrapper
+
 from .qwen3_week1 import Qwen3ModelWeek1
 from .qwen3_week2 import Qwen3ModelWeek2
-from typing import Callable
 
 
 def _release_kv_cache(kv_cache):
@@ -19,7 +21,28 @@ def simple_generate(
     sampler: Callable[[mx.array], mx.array] | None,
 ) -> None:
     def _step(model, y):
-        pass
+        x = y[None]
+        output = model(x)
+        output = output[:, -1, :]
+        logprobe = output - mx.logsumexp(output, axis=-1, keepdims=True)
+        if sampler is not None:
+            return sampler(logprobe)
+        else:
+            return mx.argmax(logprobe, axis=-1)
+
+    tokenized_prompt = tokenizer.encode(prompt)
+    detokenizer = tokenizer.detokenizer
+    seq = mx.array(tokenized_prompt)
+    x = _step(model, seq)
+    detokenizer.reset()
+    while x.item() not in tokenizer.eos_token_ids:
+        detokenizer.add_token(x.item())
+        print(detokenizer.last_segment, end="", flush=True)
+        seq = mx.concatenate([seq, x], axis=0)
+        x = _step(model, seq)
+
+    detokenizer.finalize()
+    print(detokenizer.last_segment, end="", flush=True)
 
 
 def simple_generate_with_kv_cache(

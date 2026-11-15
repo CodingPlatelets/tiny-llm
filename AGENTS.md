@@ -32,6 +32,12 @@
 ## Environment Requirements
 
 - macOS on Apple Silicon is expected by the project.
+- For this external-disk setup, read `docs/external-environment.md` and prefix
+  host commands with `scripts/external-run`, for example
+  `scripts/external-run pdm run test --week 1 --day 5`. This selects the external
+  Python/PDM tools and cache/temp paths. Keep model and dependency downloads off
+  the internal disk. Run Metal tests on macOS, with host permissions if sandbox
+  restrictions block the GPU; the shared Linux container cannot use Metal.
 - Install dependencies first:
 
 ```bash

@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+runtime="$(dirname "$project")/.runtime"
+if [ -d "$project/.venv" ]; then
+    echo "An environment already exists. Keep it or rename it before rebuilding." >&2
+    exit 1
+fi
+export UV_CACHE_DIR="$runtime/cache/uv"
+export UV_PYTHON_INSTALL_DIR="$runtime/python"
+export UV_TOOL_DIR="$runtime/tools"
+export UV_TOOL_BIN_DIR="$runtime/bin"
+export PDM_CACHE_DIR="$runtime/cache/pdm"
+export PDM_LOG_DIR="$runtime/logs/pdm"
+export TMPDIR="$runtime/tmp"
+export PATH="$runtime/bin:$PATH"
+mkdir -p "$TMPDIR" "$PDM_LOG_DIR"
+uv python install 3.12.10
+python=$(uv python find --managed-python 3.12.10)
+uv tool install --force --python "$python" pdm==2.28.1
+cd "$project"
+uv venv --python "$python" .venv
+pdm use -f "$project/.venv/bin/python"
+pdm sync --no-self

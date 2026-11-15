@@ -1,0 +1,16 @@
+{
+  "name": "tiny-llm-vscode",
+  "image": "docker.io/library/python:3.12-slim",
+  "remoteUser": "root",
+  "workspaceFolder": "/workspace/tiny-llm",
+  "forwardPorts": ["127.0.0.1:2222:22"],
+  "mounts": [
+    "type=bind,source=${localWorkspaceFolder}/../hf,target=/cache/huggingface,readonly=true"
+  ],
+  "hostRequirements": {
+    "cpus": 2,
+    "memory": "2G"
+  },
+  "postCreateCommand": "sh .appcontainer/setup.sh",
+  "postStartCommand": "sh .appcontainer/start-sshd.sh"
+}

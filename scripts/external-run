@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+code=$(dirname "$project")
+runtime="$code/.runtime"
+test -x "$project/.venv/bin/python" || { echo "Run scripts/setup-external first" >&2; exit 1; }
+export HF_HOME="$code/hf"
+export HF_HUB_CACHE="$HF_HOME/hub"
+export XDG_CACHE_HOME="$runtime/cache"
+export UV_CACHE_DIR="$runtime/cache/uv"
+export UV_PYTHON_INSTALL_DIR="$runtime/python"
+export UV_TOOL_DIR="$runtime/tools"
+export UV_TOOL_BIN_DIR="$runtime/bin"
+export PDM_CACHE_DIR="$runtime/cache/pdm"
+export PDM_LOG_DIR="$runtime/logs/pdm"
+export TMPDIR="$runtime/tmp"
+export PATH="$runtime/bin:$project/.venv/bin:$PATH"
+mkdir -p "$TMPDIR" "$PDM_LOG_DIR" "$PDM_CACHE_DIR"
+cd "$project"
+if [ "$#" -eq 0 ]; then
+    exec "$SHELL" -i
+fi
+exec "$@"

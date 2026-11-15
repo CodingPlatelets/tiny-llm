@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+cli="$(dirname "$project")/.runtime/bin/container"
+exec "$cli" exec -i tiny-llm-vscode /bin/sh -c \
+  'mkdir -p /run/sshd && exec /usr/sbin/sshd -i -e'
