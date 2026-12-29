@@ -1,14 +1,24 @@
 # 🚧 Week 3 Day 1: Continuous Batching
 
-> 🚧 This chapter is under review and may change.
+So far, each generation loop has served one request. One decode step for one
+request is a small amount of work, so most of the GPU sits idle. Today you
+decode several requests in each model call.
 
-In this chapter, we will implement **continuous batching**, which keeps a batch
-of active requests on the device and replaces each request as soon as it
-finishes.
+You start from the finished
+[Week 2 model](./week2-06-tiled-prefill-attention.md). Two of its pieces
+already handle what batching needs: RoPE accepts one position offset per
+request, and the causal mask can be rectangular. Each request still owns its
+own dense K/V cache. Today you write four things around them:
 
-So far, each generation loop has processed only one request. That may not provide
-enough work to use the device efficiently, so we will decode several requests
-in each model call.
+- `BatchingKvCache`, which lines up several requests' caches into one batch
+  and builds the matching mask;
+- the `dispatch_week3_batch_model` factory, which reuses your Week 2 model;
+- `Request.try_prefill`; and
+- the loop in `batch_generate` that admits requests, decodes them together
+  and retires finished ones.
+
+The result is a **continuous batch**: several requests decode together, and a
+finished request's place goes to a waiting one straight away.
 
 A static batch could select five prompts and run them together until every
 request finishes. However, generated sequences have different lengths. If four
@@ -53,7 +63,7 @@ mask whose query and source lengths may differ. Verify those two Week 2
 interfaces before adding the scheduler so the serving layer can use one model
 contract for every request position.
 
-Verify multi-offset RoPE and both attention paths with:
+Verify multi-offset RoPE and the rectangular causal mask with:
 
 ```bash
 pdm run test --week 3 --day 1 -- -k task_1
@@ -95,18 +105,19 @@ You can verify your solution by running:
 pdm run test --week 3 --day 1 -- -k task_2
 ```
 
-## Task 3: Exercise the Batch-Ready Model
+## Task 3: Reuse the Week 2 Model
 
 ```
-src/tiny_llm/qwen3_week2.py  (reuse unchanged)
+src/tiny_llm/models.py::dispatch_week3_batch_model
 ```
 
-Call the Week 2 model with several requests, one offset per batch element, and
-the mask returned by `BatchingKvCache`. Exercise requests joining and leaving
-at different positions. The model remains request-agnostic; slot ownership and
-lifecycle belong to the cache and scheduler.
+Implement the factory by calling `dispatch_model` for Week 2 with its
+default checkpoint. Keep the packed projection kernels you built in
+[Week 2](./week2-04-simd-matrix-prefill.md).
 
-You should pass all of the tests by running:
+Call this model with several requests, one offset per batch element, and the
+mask returned by `BatchingKvCache`. Try requests joining and leaving at
+different positions. Slot ownership belongs to the cache and scheduler.
 
 ```bash
 pdm run test --week 3 --day 1 -- -k task_3
@@ -119,23 +130,55 @@ src/tiny_llm/batch.py
 ```
 
 First implement `Request.try_prefill` by prefilling the complete prompt in one
-call. Then complete the scheduler in `batch_generate`: move finished prefills
-into idle decode slots, collect the next token and offset for each slot, and
-remove requests that reach EOS or `max_seq_len`.
+call. The visible `prefill_max_step` input is reserved for Day 2; on Day 1, give
+this call a budget that covers the complete remaining prompt. Then complete the
+scheduler in `batch_generate`. Each request passes through three states:
 
-Run the complete scheduler with:
+- **Pending.** `pending_prefill_request` holds at most one request. When its
+  prefill finishes, it may already be complete: its first generated token is
+  EOS, or it has reached `max_seq_len`. Record its result and clear
+  `pending_prefill_request` without giving it a decode slot. Otherwise find an idle slot `i`, add the request's cache for each
+  layer to slot `i` of that layer's `BatchingKvCache` with `add_request`, place
+  the request in `decode_requests[i]`, and clear `pending_prefill_request`. If
+  every slot is busy, leave it pending. The supplied loop keeps running while a
+  request is pending, so it is admitted as soon as a slot frees.
+- **Decoding.** Every iteration, collect the next token and offset of each
+  active slot, using a placeholder token and offset 0 for idle slots; the batch
+  mask already hides them.
+- **Complete.** When a slot's request reaches EOS or `max_seq_len`, call
+  `remove_request(i)` on every layer's cache, record its result, and set
+  `decode_requests[i]` back to `None` so the next pending request can use it.
+
+A prompt longer than `max_seq_len` must fail before model or cache work, and a
+generated token that would cross the limit is not emitted.
+
+Results are returned in **completion order**, because short requests can leave
+the batch before earlier long requests. Each result's `prompt_idx` maps it back
+to the original input position; do not reorder completed results into input
+order.
+
+Use the supplied scheduler checkpoint for full prefill, admission and slot
+reuse, immediate EOS, maximum-length termination, completion-order results,
+and their original `prompt_idx` values:
 
 ```bash
-pdm run batch-main
+pdm run test --week 3 --day 1 -- -k task_4
 ```
 
-By default, this command uses Qwen3-0.6B with a batch size of five and a fixed
-set of prompts. Record the longest interval between consecutive decode steps
-when one queued request has a much longer prompt. That interval is the baseline
-for Day 2. Use Day 2's `bench-chunked-prefill` runner for a publishable
-comparison: its 512-token budget processes every prompt in the checked
-64–512-token trace in one chunk, so that row is the reproducible Day 1 control.
-The runner records the exact token ids, output budget, seed, process order, and
-decode-completion gaps rather than relying on the interactive prompts above.
+Then run the complete scheduler against the real model:
+
+```bash
+pdm run batch-main --solution tiny_llm --loader week2
+```
+
+By default, `batch-main` uses Qwen3-0.6B with a batch size of five and a fixed
+set of prompts. Use it to watch the engine work: requests enter, decode,
+finish, and give up their slots. Don't time anything with it. It shuffles the
+prompt order, and its clock is cumulative.
+
+Day 2 measures this properly with `bench-chunked-prefill`, which replays a
+fixed set of requests. With a 512-token prefill budget, every prompt in its
+64–512-token set fits in one chunk, which is exactly what you built today. So
+a run with that budget is your Day 1 control for Day 2.
 
 {{#include copyright.md}}

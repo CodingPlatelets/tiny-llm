@@ -1,6 +1,7 @@
 # tiny-llm
 
 [![CI (main)](https://github.com/skyzh/tiny-llm/actions/workflows/main.yml/badge.svg)](https://github.com/skyzh/tiny-llm/actions/workflows/main.yml)
+[![Built with Raft](https://raw.githubusercontent.com/raft-builders/awesome-raft-build/main/badge/built-with-raft.svg)](https://raft.build)
 
 tiny-llm is a hands-on course for systems engineers who want to understand LLM
 inference end to end. You can think of it as an LLM-serving counterpart to
@@ -27,10 +28,12 @@ The course follows a four-week learning path:
 - **Week 1: From Matmul to Text.** Build a Qwen3 model directly from `mlx.core`
   array operations: attention, RoPE, GQA, RMSNorm, the MLP, sampling, and
   the autoregressive loop.
-- **Week 2: A Step Closer to vLLM.** Add a KV cache, establish a
-  synchronized MLX baseline, and let matched benchmarks choose each optimization.
-  The path moves from quantized decode matvec to fused model kernels, tiled
-  prefill, and split-K where the measured Qwen shapes need it.
+- **Week 2: A Faster Single Request.** Day 1 adds a `kv-cache` that grows in
+  chunks; Day 2 keeps W4 projection weights packed at `packed-weights`; Day 3
+  adds the decode matvec at `quantized-matvec`. Day 4 adds SIMD matrix prefill
+  at `simd-matmul`. Day 5 adds cumulative RMSNorm, RoPE, and SwiGLU
+  checkpoints. Day 6 adds `tiled-prefill` and runs the completed `selected`
+  model.
 - **Week 3: Build a Mini vLLM.** Introduce continuous
   batching and chunked admission, then make paged KV the canonical serving
   layout. Decode attention and FlashAttention learn to read pages directly so
@@ -64,8 +67,10 @@ The book is published at
 existing checkout with:
 
 ```bash
-pdm install -v
+pdm use 3.14.10
+pdm install -v --check --frozen-lockfile
 pdm run check-installation
+pdm run build-ext-ref
 pdm run test-refsol -- -- -k week_1
 ```
 
@@ -107,20 +112,19 @@ one explicit byte range through the existing loop.
 | 1.5 | Load the Model | ✅ | ✅ | ✅ | ✅ |
 | 1.6 | Generate Responses (aka Decoding) | ✅ | ✅ | ✅ | ✅ |
 | 1.7 | Sampling | ✅ | ✅ | ✅ | ✅ |
-| 2.1 | KV Cache | ✅ | ✅ | ✅ | 🚧 |
-| 2.2 | Benchmarking and Profiling | ✅ | ✅ | ✅ | 🚧 |
-| 2.3 | Quantize the Model | ✅ | ✅ | ✅ | 🚧 |
-| 2.4 | Fused Model Kernels | ✅ | ✅ | ✅ | 🚧 |
-| 2.5 | Fused Decode Attention | ✅ | ✅ | ✅ | 🚧 |
-| 2.6 | SIMD-Matrix Prefill | ✅ | ✅ | ✅ | 🚧 |
-| 2.7 | Split-K Prefill | ✅ | ✅ | ✅ | 🚧 |
+| 2.1 | KV Cache (`kv-cache`) | 🚧 | 🚧 | ✅ | 🚧 |
+| 2.2 | Packed W4 Weights (`packed-weights`) | 🚧 | 🚧 | ✅ | 🚧 |
+| 2.3 | Decode Matvec (`quantized-matvec`) | 🚧 | 🚧 | ✅ | 🚧 |
+| 2.4 | SIMD Prefill (`simd-matmul`) | 🚧 | 🚧 | ✅ | 🚧 |
+| 2.5 | Fused Kernels (`rmsnorm`, `rope`, `swiglu`) | 🚧 | 🚧 | ✅ | 🚧 |
+| 2.6 | Tiled Attention (`tiled-prefill`, `selected`) | 🚧 | 🚧 | ✅ | 🚧 |
 | 3.1 | Continuous Batching | ✅ | ✅ | ✅ | 🚧 |
 | 3.2 | Chunked Prefill | ✅ | ✅ | ✅ | 🚧 |
 | 3.3 | Paged KV Cache | ✅ | ✅ | ✅ | 🚧 |
 | 3.4 | Direct Paged Attention | ✅ | ✅ | ✅ | 🚧 |
 | 3.5 | Paged FlashAttention | ✅ | ✅ | ✅ | 🚧 |
-| 3.6 (optional) | Speculative Decoding | ✅ | ✅ | ✅ | 🚧 |
-| 3.x (optional) | MoE (Mixture of Experts) | ✅ | ✅ | ✅ | 🚧 |
+| 3.6 (optional) | MoE (Mixture of Experts) | ✅ | ✅ | ✅ | 🚧 |
+| 3.7 (optional) | Speculative Decoding | ✅ | ✅ | ✅ | 🚧 |
 | 4.1 | Validated Agent Loop | ✅ | ✅ | ✅ | 🚧 |
 | 4.2 | Inspect a Workspace | ✅ | ✅ | ✅ | 🚧 |
 | 4.3 | Edit, Validate, and Record | ✅ | ✅ | ✅ | 🚧 |
@@ -131,6 +135,10 @@ one explicit byte range through the existing loop.
 | 4.8 | Fork, Steer, and Select | ✅ | ✅ | ✅ | 🚧 |
 | 4.9 | Bound Tool Evidence | ✅ | ✅ | ✅ | 🚧 |
 
+Earlier Week 2 chapter URLs not reused by the active six days still serve
+their historical pages, which are hidden from the book's sidebar. The
+five-day Day 3 to 5 addresses redirect to their renumbered chapters.
+
 Other topics not covered include quantized or compressed KV caches,
 cross-request prefix caching, fine-tuning, and long-context techniques.
 
@@ -139,3 +147,7 @@ cross-request prefix caching, fine-tuning, and long-context techniques.
 Join skyzh's Discord server to study with the tiny-llm community.
 
 [![Join skyzh's Discord Server](book/src/discord-badge.svg)](https://skyzh.dev/join/discord)
+
+Community port: [amagilabs/tiny-llm-cuda](https://github.com/amagilabs/tiny-llm-cuda)
+is an unofficial CUDA (NVIDIA GPU) backend for the reference solution kernels,
+via MLX's CUDA backend.

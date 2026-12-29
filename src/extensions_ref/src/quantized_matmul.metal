@@ -2,8 +2,9 @@
 #include <metal_simdgroup_matrix>
 #include "mlx/backend/metal/kernels/utils.h"
 #include "mlx/backend/metal/kernels/complex.h"
-#include "mlx/backend/metal/kernels/steel/gemm/loader.h"
-#include "mlx/backend/metal/kernels/steel/gemm/mma.h"
+#include "cooperative_matrix.h"
+
+constant bool qmm_full_tiles [[function_constant(110)]];
 
 template <typename T>
 [[kernel]] void quantized_matmul_vanilla_w4a16_g128(
@@ -93,7 +94,7 @@ template <typename T, typename IndexT>
 // each group then computes a 16x16 quadrant with four 8x8 matrix fragments.
 // This reuses each device-memory load across 32 output values without ever
 // materializing a full dequantized weight matrix.
-template <typename T, typename OutT>
+template <typename T, typename OutT, int OUTPUT_ROWS = 32>
 inline void quantized_matmul_block_w4a16_g128(
     device const T* scales,
     device const T* biases,
@@ -106,6 +107,7 @@ inline void quantized_matmul_block_w4a16_g128(
     const int reduction_start,
     const int reduction_end,
     const int output_offset,
+    const bool full_tiles,
     threadgroup T* activation_tile,
     threadgroup T* weight_tile,
     threadgroup T* quantization_parameters,
@@ -119,30 +121,22 @@ inline void quantized_matmul_block_w4a16_g128(
     constexpr int group_size = 128;
     constexpr int packs_per_item = 8;
     constexpr uint32_t mask = 0xf;
-    const int row_base = group_id.y * output_block_size;
+    const int row_base = group_id.y * OUTPUT_ROWS;
     const int column_base = group_id.x * output_block_size;
     const int packed_cols = N / packs_per_item;
     const int groups_per_row = N / group_size;
 
-    using block_mma = mlx::steel::BlockMMA<
-        T, OutT, output_block_size, output_block_size,
-        reduction_block_size, 2, 2, false, true,
-        padded_reduction_size, padded_reduction_size>;
-    using activation_loader = mlx::steel::BlockLoader<
+    using block_mma = tiny_llm::CooperativeBlockMMA<
+        T, OutT, padded_reduction_size, OUTPUT_ROWS>;
+    using activation_loader = tiny_llm::CooperativeTileLoader<
         T, output_block_size, reduction_block_size,
-        padded_reduction_size, 1, 128>;
+        padded_reduction_size, 128, false, true>;
     block_mma mma(simdgroup, lane);
-    activation_loader load_activation(
-        a + row_base * N + reduction_start,
-        N,
-        activation_tile,
-        simdgroup,
-        lane);
 
     const int weight_output = thread_id / 4;
     const int weight_pack = thread_id % 4;
     const int output_column = column_base + weight_output;
-    const bool valid_output = output_column < K;
+    const bool valid_output = full_tiles || output_column < K;
     device const uint32_t* weight_source = valid_output
         ? b + output_column * packed_cols + reduction_start / packs_per_item +
             weight_pack
@@ -158,7 +152,7 @@ inline void quantized_matmul_block_w4a16_g128(
     // group.
     if (thread_id < output_block_size) {
         const int parameter_output = column_base + thread_id;
-        const bool valid_parameter = parameter_output < K;
+        const bool valid_parameter = full_tiles || parameter_output < K;
         const int parameter_index =
             parameter_output * groups_per_row + reduction_start / group_size;
         quantization_parameters[thread_id] =
@@ -172,12 +166,22 @@ inline void quantized_matmul_block_w4a16_g128(
          reduction_base += reduction_block_size) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (row_base + output_block_size <= M) {
-            load_activation.load_unsafe();
-        } else {
-            load_activation.load_safe(short2(
-                reduction_block_size,
-                max(0, M - row_base)));
+        const int valid_reduction = full_tiles ? reduction_block_size : clamp(
+            min(N, reduction_end) - reduction_base,
+            0,
+            reduction_block_size);
+        // Each 32-row slice retains the existing 16-byte cooperative load.
+        #pragma unroll
+        for (int row_offset = 0; row_offset < OUTPUT_ROWS; row_offset += 32) {
+            const int valid_rows = full_tiles ? 32
+                : clamp(M - row_base - row_offset, 0, 32);
+            activation_loader::load(
+                a + (row_base + row_offset) * N + reduction_base,
+                N,
+                activation_tile + row_offset * padded_reduction_size,
+                thread_id,
+                valid_rows,
+                valid_reduction);
         }
 
         const uint32_t packed = valid_output ? *weight_source : 0;
@@ -194,9 +198,8 @@ inline void quantized_matmul_block_w4a16_g128(
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        mma.mma(activation_tile, weight_tile);
+        mma.multiply_accumulate(activation_tile, weight_tile);
 
-        load_activation.next();
         weight_source += reduction_block_size / packs_per_item;
         quantization_group_step += reduction_block_size;
         if (quantization_group_step == group_size) {
@@ -206,7 +209,7 @@ inline void quantized_matmul_block_w4a16_g128(
             if (next_reduction_base < reduction_end &&
                 thread_id < output_block_size) {
                 const int parameter_output = column_base + thread_id;
-                const bool valid_parameter = parameter_output < K;
+                const bool valid_parameter = full_tiles || parameter_output < K;
                 const int parameter_index = parameter_output * groups_per_row +
                     next_reduction_base / group_size;
                 quantization_parameters[thread_id] =
@@ -217,8 +220,10 @@ inline void quantized_matmul_block_w4a16_g128(
         }
     }
 
-    const short valid_rows = min(output_block_size, M - row_base);
-    const short valid_columns = min(output_block_size, K - column_base);
+    const short valid_rows = full_tiles ? OUTPUT_ROWS
+        : min(OUTPUT_ROWS, M - row_base);
+    const short valid_columns = full_tiles ? output_block_size
+        : min(output_block_size, K - column_base);
     mma.store_result_safe(
         out + output_offset + row_base * K + column_base,
         K,
@@ -243,7 +248,7 @@ template <typename T>
     threadgroup T weight_tile[32 * 40];
     threadgroup T quantization_parameters[2 * 32];
     quantized_matmul_block_w4a16_g128(
-        scales, biases, a, b, out, M, N, K, 0, N, 0,
+        scales, biases, a, b, out, M, N, K, 0, N, 0, qmm_full_tiles,
         activation_tile, weight_tile, quantization_parameters,
         group_id, thread_id, simdgroup, lane);
 }
@@ -271,7 +276,7 @@ template <typename T>
     quantized_matmul_block_w4a16_g128(
         scales, biases, a, b, partials, M, N, K,
         reduction_start, reduction_start + partition_size,
-        group_id.z * partition_stride, activation_tile, weight_tile,
+        group_id.z * partition_stride, false, activation_tile, weight_tile,
         quantization_parameters, group_id, thread_id, simdgroup, lane);
 }
 
@@ -555,3 +560,27 @@ instantiate_kernel("quantized_matvec_x8_w4a16_g128_f16", quantized_matvec_x8_w4a
 instantiate_kernel("quantized_matvec_x8_w4a16_g128_bf16", quantized_matvec_x8_w4a16_g128, bfloat16_t);
 instantiate_kernel("quantized_matvec_x4_fast_w4a16_g128_f16", quantized_matvec_x4_fast_w4a16_g128, half);
 instantiate_kernel("quantized_matvec_x4_fast_w4a16_g128_bf16", quantized_matvec_x4_fast_w4a16_g128, bfloat16_t);
+
+// Accepted M64 reuse schedule, implemented with the course-owned block math.
+// The selector admits only the two full 256-row BF16 Qwen3-4B MLP domains.
+[[kernel]] void mlp_qmm_m64_bf16(
+    device const uint32_t* weights [[buffer(0)]],
+    device const bfloat* scales [[buffer(1)]],
+    device const bfloat* biases [[buffer(2)]],
+    device const bfloat* inputs [[buffer(3)]],
+    device bfloat* output [[buffer(4)]],
+    constant int& reduction [[buffer(5)]],
+    constant int& columns [[buffer(6)]],
+    constant int& rows [[buffer(7)]],
+    uint3 group_id [[threadgroup_position_in_grid]],
+    uint thread_id [[thread_index_in_threadgroup]],
+    uint simdgroup [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup bfloat activation_tile[64 * 40];
+    threadgroup bfloat weight_tile[32 * 40];
+    threadgroup bfloat parameters[2 * 32];
+    quantized_matmul_block_w4a16_g128<bfloat, bfloat, 64>(
+        scales, biases, inputs, weights, output, rows, reduction, columns,
+        0, reduction, 0, true, activation_tile, weight_tile, parameters,
+        group_id, thread_id, simdgroup, lane);
+}

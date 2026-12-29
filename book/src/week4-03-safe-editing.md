@@ -13,6 +13,12 @@ read file -> propose exact edit -> operator approves -> recheck bytes
 The important idea is not broad autonomy. It is an explicit boundary between a
 model proposal and a local side effect.
 
+Before running the focused cycle, predict three facts: how many approvals and
+receipts exist after a denied effect, whether stale-read detection changes any
+file bytes, and which evidence remains after a validation command returns a
+nonzero status. The workspace, receipt log, and event trace let you check those
+answers independently of the model's final sentence.
+
 ## The Teaching Boundary
 
 Use this checkpoint with one trusted operator, one Python process, and a
@@ -29,13 +35,18 @@ stops at this receipt boundary.
 
 ## Files and Public Surface
 
-Implement the TODO bodies in these cumulative starter files:
+Later checkpoint, compaction, steering, evaluation, branching, and evidence
+modules are already declared in the cumulative Day 9 scaffold. Their later-day
+implementation work is out of scope. Day 3 owns only the following Day 1--3
+surfaces:
+
+Implement the TODO bodies in these starter files:
 
 | File | Public names | Responsibility |
 | --- | --- | --- |
 | `src/tiny_llm/agent/workspace.py` | `ToolPolicy`, `Workspace` | Authorize reads, approved edits, and one exact validation command. |
 | `src/tiny_llm/agent/receipts.py` | `EffectReceipt`, `ReceiptStore` | Represent effects and optionally append verified JSONL records. |
-| `src/tiny_llm/agent/__init__.py` | cumulative Day 1--3 API | Export the two receipt types. |
+| `src/tiny_llm/agent/__init__.py` | Day 1--3 names within the final scaffold | Export the two receipt types. |
 
 `ToolPolicy` keeps its first three Day 2 fields and adds:
 
@@ -178,17 +189,18 @@ edit receipt names `app.py`; the validation receipt has an empty artifact tuple.
 The final answer is still a model statement, so the validation status in the
 trace is the evidence that matters.
 
-## Run the Cumulative Checkpoint
+## Run the Day 3 Checkpoint
 
-From the repository root, copy and run the learner checkpoint:
+From the repository root, run the cumulative learner checkpoint:
 
 ```bash
 pdm run test --week 4 --day 3
 ```
 
-Before you implement the TODOs, the copied test is expected to fail because the
-new starter methods return `None`. Keep those failures until you solve each
-task; do not import `tiny_llm_ref` from the starter.
+Before you implement the TODOs, the Day 3 cases are expected to fail because
+the new starter methods return `None`. The command force-refreshes and runs the
+supplied learner tests for Days 1--3 together. Keep the Day 3 failures until you
+solve each task; do not import `tiny_llm_ref` from the starter.
 
 Course maintainers can check the supplied implementation without copying the
 learner test:
@@ -197,70 +209,47 @@ learner test:
 pdm run test-refsol --week 4 --day 3
 ```
 
-The cumulative course-code guard checks exact public signatures, dataclass
-fields, package exports, TODO-only starter bodies, and absence of future APIs.
+The course-code guard checks exact public signatures, dataclass fields,
+package exports, and TODO-only starter bodies across the final declaration
+scaffold.
 
-## Explore the Full Cycle with a Real Model
+## Run the Fixed Autoreject Fixture
 
-Keep the scripted checkpoint as the deterministic proof. This manual exercise
-lets a real model plan the same Day 3 cycle from one natural-language goal.
-Its wording and tool order can vary, and completion is not an automated test.
-Use a fresh disposable directory with no secrets.
-
-The CLI default is `qwen3-4b` (`Qwen/Qwen3-4B-MLX-4bit`), whose cached weights
-use about 2 GiB; use that lower-resource option when needed. The recorded
-exploratory run below used `mlx-community/Qwen3-30B-A3B-4bit`, whose cached
-weights use about 16 GiB and require sufficient Apple unified memory. Model
-behavior and tool order vary with either choice. Both require macOS on Apple
-Silicon and the installed MLX dependencies. An uncached first run downloads
-the selected weights from Hugging Face and needs network access plus the
-corresponding free disk space. If MLX, network access, disk space, unified
-memory, or the weights are unavailable, model loading fails before any tool
-call; do not treat a scripted checkpoint as evidence that this live run
-occurred.
-
-Pre-create the workspace, an existing file, and one focused validation fixture:
+From the checkout root after repository setup and `pdm run build-ext-ref`,
+run the supplied reference fixture. The command uses the installed packages
+and skips PDM's dependency sync and update check.
 
 ```bash
-EDIT_ROOT="$(mktemp -d)"
-printf '%s\n' \
-  'def greeting(name):' \
-  '    return f"Hello, {name}!"' > "$EDIT_ROOT/app.py"
-cat > "$EDIT_ROOT/validate.py" <<'PY'
-from pathlib import Path
-from app import greeting
-
-assert greeting("Ada") == "Welcome, Ada!"
-assert Path("NOTES.md").read_text() == "Greeting now says Welcome.\n"
-print("validation passed")
-PY
+PDM_CHECK_UPDATE=false pdm run --skip pre_run agent -- --autoreject-fixture
 ```
 
-Now give the real model one goal. `--allow-command` names the only command it
-may run, including its exact arguments. Each proposed write, edit, or command
-still pauses at a default-No learner approval prompt:
+The run uses scripted responses and creates a fresh temporary workspace with
+one file, `app.py`. It lists and reads that file, denies a write with unapproved
+content, changes `Hello` to `Welcome` and creates `NOTES.md` with the line
+`Greeting now says Welcome.` and a trailing newline. The approved
+`validate_fixture` action compares the two files with fixed expected bytes
+inside the harness. It runs offline with scripted responses.
+The harness keeps the receipt log outside the tool workspace.
 
-```bash
-pdm run agent -- --model mlx-community/Qwen3-30B-A3B-4bit --root "$EDIT_ROOT" \
-  --allow-writes \
-  --allow-command "python validate.py" \
-  --receipt-log .agent-receipts.jsonl \
-  "Inspect the workspace. Create NOTES.md containing exactly 'Greeting now says Welcome.' followed by a newline, precisely change app.py so greeting says Welcome instead of Hello, run the allowed validation, react to its evidence, and finish with a brief summary. Use workspace tools to gather evidence before any effect. Your first response must be one tool request, every response must contain exactly one JSON object, and do not finish until the requested files and validation evidence have been inspected."
-```
+Read the JSON report for the denial, the two changed paths, the successful
+validation and the three effect receipts. The harness checks these against
+the actual files and receipts and removes the temporary directory. Use the
+Day 3 checkpoint tests to check your learner implementation.
 
-Read every approval payload before answering `y`. The live trace shows the
-model response, parsed action, tool observation, validation status/output, and
-final answer. Afterward, inspect the changed bytes and the durable effect
-receipts rather than trusting the final prose alone:
+## Try the Interactive CLI
 
-```bash
-cat "$EDIT_ROOT/app.py" "$EDIT_ROOT/NOTES.md"
-cat "$EDIT_ROOT/.agent-receipts.jsonl"
-```
+The optional real-model CLI uses the Week 2 engine and the Day 1
+generation helper. Day 2 shows the cached model and reference build setup.
+For a manual run, use `--root` and a task, and add `--allow-writes` to
+enable edit and write proposals.
+Use a disposable directory with no secrets. Each write, edit or command
+needs a default-No approval at the terminal. A command
+gets the process permissions of the CLI, even with an exact allowlist. The
+fixed fixture above is the validation run for this walkthrough.
 
-The receipt records preserve the approved `write_file`, `edit_file`, and
-`run_command` arguments and outcomes. The status and captured output in the
-validation receipt are the evidence to compare with the changed bytes.
+`--receipt-log` accepts a workspace-relative path with existing real
+directories and a regular, single-link file, or a new filename. Read the
+log yourself after the run. The model's file tools cannot access it.
 
 ## Checkpoint
 
@@ -270,5 +259,9 @@ the file, validate with one exact command, and retain simple evidence of both
 effects. Continue with [Day 4: Checkpoint and Resume](week4-04-sessions.md) to
 save one complete observation boundary and restore it through a fresh scripted
 model without turning Day 3 into production infrastructure.
+
+Day 3 is the last mechanism exposed by the real-model CLI. Days 4--9 use
+deterministic library checkpoints, and the separate supplied Week 4 capstone
+connects all nine completed days into one runnable deterministic product path.
 
 {{#include copyright.md}}

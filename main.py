@@ -2,9 +2,24 @@ from mlx_lm import load
 import mlx_lm
 import mlx.core as mx
 import argparse
+import inspect
+import warnings
 
 import mlx_lm.sample_utils
 from model_names import shortcut_name_to_full_name
+
+
+def generation_limits(generate, max_tokens):
+    # Remove this fallback once the learner's generation functions accept max_tokens.
+    if "max_tokens" in inspect.signature(generate).parameters:
+        return {"max_tokens": 256 if max_tokens is None else max_tokens}
+    if max_tokens is not None:
+        parser.error(f"{generate.__name__} does not support --max-tokens yet")
+    warnings.warn(
+        f"{generate.__name__} does not support --max-tokens yet. Output is unbounded."
+    )
+    return {}
+
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--model", type=str, default="qwen3-0.6b")
@@ -20,6 +35,12 @@ parser.add_argument("--device", type=str, default="gpu")
 parser.add_argument("--sampler-temp", type=float, default=0)
 parser.add_argument("--sampler-top-p", type=float, default=None)
 parser.add_argument("--sampler-top-k", type=int, default=None)
+parser.add_argument(
+    "--max-tokens",
+    type=int,
+    default=None,
+    help="maximum number of newly emitted non-EOS tokens",
+)
 parser.add_argument("--enable-thinking", action="store_true")
 parser.add_argument(
     "--disable-paged-attention",
@@ -30,13 +51,15 @@ parser.add_argument(
     "--week2-checkpoint",
     choices=(
         "kv-cache",
+        "packed-weights",
         "quantized-matvec",
-        "decode-attention",
+        "simd-matmul",
         "rmsnorm",
         "rope",
         "swiglu",
-        "simd-matmul",
-        "split-k",
+        "tiled-prefill",
+        "selected",
+        "capacity-cache",  # Legacy alias for kv-cache.
     ),
     help="run one cumulative Week 2 model checkpoint",
 )
@@ -52,17 +75,31 @@ if (
     and args.device != "gpu"
     and (
         args.loader == "week3"
-        or (args.loader == "week2" and args.week2_checkpoint != "kv-cache")
+        or (
+            args.loader == "week2"
+            and (args.week2_checkpoint or "selected")
+            not in ("kv-cache", "capacity-cache")
+        )
     )
 ):
     parser.error(
-        "The completed Week 2 and Week 3 custom-kernel models are GPU-only; "
-        "use the Week 2 kv-cache checkpoint for the readable pre-kernel path"
+        "Week 3 and the Week 2 packed-weight checkpoints require GPU; "
+        "the Day 1 Week 2 checkpoints use the readable path"
     )
 if args.disable_paged_attention and args.loader != "week3":
     parser.error("--disable-paged-attention requires --loader week3")
 if args.disable_paged_attention and args.solution == "mlx":
     parser.error("--disable-paged-attention is not supported with --solution mlx")
+if args.max_tokens is not None and args.max_tokens < 0:
+    parser.error("--max-tokens must be non-negative")
+if args.draft_model and (
+    args.sampler_temp != 0
+    or args.sampler_top_p is not None
+    or args.sampler_top_k is not None
+):
+    parser.error("--draft-model supports greedy decoding only; remove sampler options")
+if args.draft_model and args.loader == "week1":
+    parser.error("--draft-model is not supported with --loader week1")
 
 use_mlx = False
 if args.solution == "tiny_llm":
@@ -93,14 +130,24 @@ elif args.solution == "mlx":
 else:
     raise ValueError(f"Solution {args.solution} not supported")
 
+if args.max_tokens == 0:
+    raise SystemExit(0)
+
+if (
+    args.solution in ("tiny_llm_ref", "ref")
+    and args.loader == "week2"
+    and args.draft_model
+):
+    from tiny_llm_ref._speculative_cli import (
+        _speculative_generate_for_cli as speculative_generate,
+    )
+
 args.model = shortcut_name_to_full_name(args.model)
 mlx_model, tokenizer = load(args.model)
 
 if args.draft_model:
     args.draft_model = shortcut_name_to_full_name(args.draft_model)
     draft_mlx_model, draft_tokenizer = load(args.draft_model)
-    if args.loader == "week1":
-        raise ValueError("Draft model not supported for week1")
 else:
     draft_mlx_model = None
     draft_tokenizer = None
@@ -170,7 +217,13 @@ with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
             args.sampler_temp, top_p=args.sampler_top_p, top_k=args.sampler_top_k
         )
         if args.loader == "week1":
-            simple_generate(tiny_llm_model, tokenizer, prompt, sampler=sampler)
+            simple_generate(
+                tiny_llm_model,
+                tokenizer,
+                prompt,
+                sampler=sampler,
+                **generation_limits(simple_generate, args.max_tokens),
+            )
         elif args.loader in ("week2", "week3"):
             if draft_tiny_llm_model is not None:
                 speculative_generate(
@@ -179,12 +232,24 @@ with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
                     draft_tokenizer,
                     tokenizer,
                     prompt,
+                    **generation_limits(speculative_generate, args.max_tokens),
                 )
             else:
-                simple_generate_with_kv_cache(tiny_llm_model, tokenizer, prompt)
+                simple_generate_with_kv_cache(
+                    tiny_llm_model,
+                    tokenizer,
+                    prompt,
+                    **generation_limits(simple_generate_with_kv_cache, args.max_tokens),
+                )
     else:
         sampler = mlx_lm.sample_utils.make_sampler(
             args.sampler_temp, top_p=args.sampler_top_p, top_k=args.sampler_top_k
         )
-        for resp in stream_generate(tiny_llm_model, tokenizer, prompt, sampler=sampler):
+        for resp in stream_generate(
+            tiny_llm_model,
+            tokenizer,
+            prompt,
+            sampler=sampler,
+            max_tokens=256 if args.max_tokens is None else args.max_tokens,
+        ):
             print(resp.text, end="", flush=True)

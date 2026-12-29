@@ -2,30 +2,39 @@
 
 > 🚧 This chapter is under review and may change.
 
-In this chapter, we will tile page-aware attention for multi-token queries.
-The operator translates logical K/V positions through `block_table`, stages
-page-backed tiles on chip, and combines them with online softmax. Short queries
-continue to use the vector decode schedule from Day 4; long prefill chunks use
-the tiled schedule developed here.
+In this chapter, you will replace the correctness-first implementation
+for the supported BF16 long-prefill hot case with paged FlashAttention. The
+operator still translates logical K/V positions through `block_table`, but it
+now stages page-backed tiles on chip and combines them with online softmax.
+Short decode and shapes outside the optimized region keep their correct Day 4
+fallbacks.
 
-This is a required chapter. FlashAttention belongs here rather than in Week 2
-because the serving model's real K/V source is now the page pool. Building a
-dense-only kernel first would create a second attention path and then require
-students to relearn its memory schedule around page translation.
+Day 5 starts differently from an ordinary correctness checkpoint: the public
+behavior tests may already pass with your Day 4 implementation. That is
+intentional. Your work is to make the optimized path real and reachable while
+preserving the same observable behavior. The manual control-flow trace at the
+end of the chapter is the completion feedback for that performance change; it
+is guidance, not a hidden grading requirement.
+
+This is a required chapter. Week 2's dense tiled kernel teaches the
+online-softmax update, but the serving model's K/V source is now the page
+pool. Reuse that arithmetic while translating each K/V tile through the
+block table; the dense loading schedule cannot read paged state directly.
 
 ## Prerequisites
 
 This chapter combines four prerequisites:
 
-- Week 2 Day 5 introduced the online-softmax recurrence.
-- Week 2 Day 6 introduced the cooperative 32×32 tile built from BF16 8×8
-  SIMD-matrix fragments.
+- [Week 2 Day 6](./week2-06-tiled-prefill-attention.md) introduced the
+  online-softmax recurrence for tiled dense prefill attention.
+- [Week 2 Day 4](./week2-04-simd-matrix-prefill.md) introduced cooperative
+  SIMD-matrix fragments for quantized projection prefill.
 - Week 3 Day 3 introduced physical pages and block tables.
 - Week 3 Day 4 introduced direct page-walking attention and the decode
   schedule.
 
-No new model dtype is introduced here. Preserve the Week 2 precision contract
-at the `paged_attention` boundary.
+Today adds no new model dtype. Keep the same precision as Week 2 at the
+`paged_attention` boundary.
 
 ## Why Optimize the Paged Path
 
@@ -38,8 +47,8 @@ that intermediate too large. Paged FlashAttention does both:
 2. it keeps only a query tile, one K/V tile, and online-softmax state on chip;
 3. it writes the normalized output once after all visible pages are consumed.
 
-The algorithm is still exact attention. Only the order of loads and reductions
-changes.
+The algorithm remains numerically equivalent attention under the course's BF16
+rounding tolerance. Only the order of loads and reductions changes.
 
 ## Keep the Day 4 Interface
 
@@ -58,26 +67,48 @@ paged_attention(
 )
 ```
 
-Put the shape dispatch inside the extension:
+The reference solution puts this shape dispatch inside the extension:
 
 | Query shape | Schedule |
 |---|---|
 | `L <= 8` | Keep the Day 4 vector paged-decode kernel. |
 | `L > 8`, BF16, `D == 128` | Use the tiled paged FlashAttention kernel. |
+| Every other supported shape | Keep a correct direct page-walking fallback. |
 
-The completed Week 3 model therefore has one paged-attention contract and two
-workload-specific GPU schedules.
+So the finished Week 3 model has one paged-attention interface, with a faster
+path for long BF16 prefill. The tests do not check kernel names, the dispatch
+threshold, tile shapes, private flags, helpers or file layout. Any
+implementation that behaves the same passes, including one built on an
+external low-level library.
 
 ## Task 1: Tile Queries and Paged K/V
 
-Begin `paged_attention_mma_bf16_d128` in
+The reference walkthrough begins `paged_attention_mma_bf16_d128` in
 `src/extensions/src/paged_attention.metal`. Keep
-`paged_attention_decode` and `paged_attention_scalar_f32` from Day 4 unchanged;
-they remain the short-query and generic controls.
+`paged_attention_decode`, `paged_attention_scalar_f32`, and
+`paged_attention_scalar_bf16` from Day 4 unchanged; they remain the short-query
+and generic controls.
 
 Use eight SIMD groups to cover a 64-row query block. Each SIMD group owns eight
 query rows and represents matrix operands as 8×8 fragments. Stage 32 logical
 K/V positions per iteration.
+
+The reference keeps each lane's two fragment elements in ordinary vectors
+between matrix operations: `float2` for FP32 scores and output accumulators, and
+`vec<bfloat, 2>` for Q, K, V and the rounded probabilities. Build the
+`simdgroup_matrix` operands at the multiply-accumulate call, then copy its
+two result elements back. This changes how long the matrix objects live,
+not the attention equation. Keep the same lane coordinates, row-reduction
+order, mask and BF16 conversion points.
+
+How much does it help? On one M4 Pro with Qwen3-4B, with a fixed queue of
+eight prompts of 649 to 1,462 tokens prefilled in chunks of up to 256 tokens,
+whole-queue throughput increased by 6.89% with one decode slot and 7.34% with
+four. Those are medians
+over six paired runs each, and every pair favored the new representation. Peak
+MLX allocation did not change. The measurement covers the whole queue, not the
+time to each request's first token, and it is one machine and one workload.
+Measure your own requests before counting it as a gain on yours.
 
 For every logical key row in a tile:
 
@@ -96,10 +127,11 @@ The Qwen path uses 128-token pages and a 32-token K/V tile. An aligned tile is
 therefore physically contiguous even when the logical sequence as a whole is
 not. Assign each thread contiguous elements through a cooperative block loader
 so adjacent lanes issue coalesced reads. Keep a generic loader for a tile that
-crosses a page boundary. Your Metal kernel may use MLX's low-level Steel
-block-loader header for this load primitive, while your solution owns the page
-translation, tile schedule, online softmax, primitive, and dispatch. It does
-not instantiate MLX attention.
+crosses a page boundary. The reference reuses the
+`CooperativeTileLoader` from Week 2 and the same 8×8 `simdgroup_matrix`
+multiply, so those mechanisms remain visible. You may choose a different internal helper or
+low-level library as long as the operator retains direct page-table semantics
+and equivalent public behavior.
 
 Tail cases are required. A query block, K/V tile, final page, or context may be
 partially full, and physical page ids need not be consecutive.
@@ -146,29 +178,43 @@ Complete the long-query selection in `PagedAttention::eval_gpu` in
 `tiny_llm_ext::paged_attention` and the Python `paged_attention` signature
 unchanged.
 
-Use the GPU-debugging ladder from Week 2 Day 3:
+Use the [GPU-debugging ladder from Week 2 Day 2](./week2-02-quantize-model.md#before-you-write-metal-how-to-debug-a-kernel):
 
 1. compare Day 4 page-walking attention with the readable equation written
    with `mlx.core`;
 2. compare paged FlashAttention with the Day 4 path;
-3. only then benchmark the tiled kernel.
+3. trace the model-to-kernel route, then design a matched operator benchmark
+   before making a speed claim.
 
-Required fixtures include:
+The behavior fixtures cover:
 
 - a context contained in one page;
-- a tile that crosses a page boundary;
-- non-consecutive physical page ids;
-- `L = 65` and a context whose length is not a tile multiple;
-- causal decode after the paged prefill;
-- GQA where multiple query heads map to one K/V head;
-- output dtype remains BF16.
+- a partial query block and context tail with non-consecutive physical pages;
+- poisoned unused pages and tail slots, which must not affect the result;
+- batched GQA where multiple query heads map to one K/V head;
+- causal and non-causal calls, including an explicit scale;
+- short decode and generic BF16 head-dimension fallbacks;
+- a model-level long-prefill comparison through the public Week 3 path;
+- output shape and dtype, plus numerical agreement with dense attention.
+
+These are public input/output checks. They do not inspect allocator choices,
+page identifiers chosen by an implementation, kernel names, or routing state.
 
 Force `mx.eval` immediately after each operator so compilation, dispatch, and
 addressing failures are reported at the responsible call.
 
+The new kernel and dispatch live in the extension, so rebuild it before every
+test run; otherwise the tests still exercise your previous Day 4 build:
+
 ```bash
+pdm run build-ext
 pdm run test --week 3 --day 5
 ```
+
+If this command is green before you begin Day 5, you have confirmed that Day
+4's correctness boundary is intact. Continue with the optimized implementation
+and use the trace below to confirm that the supported hot case no longer takes
+the scalar fallback.
 
 ## Task 4: Integrate and Measure
 
@@ -178,54 +224,127 @@ extension function.
 
 The Week 3 model should use the tiled paged path automatically for supported
 long prefills. Short queries continue through the vector paged-decode schedule.
-Neither path gathers a dense K/V tensor.
+Neither path gathers a dense K/V tensor. The model uses your Week 2 packed
+projection kernels.
 
-Measure the completed operator in the continuous-serving trace. Report prompt
-range, page size, batch size, hardware, prefill throughput, decode throughput,
-request throughput, peak KV storage, and logical KV copy volume:
+The course does not yet have a benchmark that compares today's tiled schedule
+with Day 4's kernel on the same long BF16 prompts, changing nothing else. The
+runs below measure the whole server, so they cannot show what today's kernel
+alone gained.
+
+Run the whole-server check on your solution. Both offline benchmarks below
+require the optional Qwen3-4B weights in your local cache. Download them with
+the command in [Setup](./setup.md#download-the-model-parameters) first.
 
 ```bash
-pdm run bench-serving-progression --offline --repeats 4 \
+week3_result_root="$HOME/tiny-llm-week3-results"
+mkdir -p "$week3_result_root"
+week3_result_dir="$(mktemp -d "$week3_result_root/run-XXXXXX")"
+
+pdm run bench-serving-progression --solution tiny_llm --offline --repeats 4 \
   --model qwen3-4b --num-seqs 16 --batch-size 4 \
   --min-input-len 128 --max-input-len 1024 \
   --min-output-len 32 --max-output-len 128 --prefill-step 128 \
   --warmup 1 --cooldown-seconds 1 \
-  --json-output benchmark_results/m4-pro-qwen3-4b-week3-serving-mlx-0.32.0.json
+  --json-output "$week3_result_dir/serving-tiny-llm.json"
 ```
 
-FlashAttention is expected to matter more as prefill grows. It should not
-replace the Day 4 decode schedule: a one-token query has no query-tile reuse.
+This writes a new JSON file. To compare with the reference solution, rerun the
+same flags with `--solution ref` and a different file name.
 
-On the checked M4 Pro trace, the complete direct-paged path reaches 679.56
-prefill tok/s, 41.88 output tok/s, 82.11 decode tok/s, and 0.558 requests/s.
-Relative to dense serving on the same trace, output and request throughput are
-28.7% higher, decode throughput is 62.8% higher, and peak KV storage is 47.4%
-lower. These are cumulative Week 3 path results; the serving trace does not
-isolate the Day 5 prefill schedule from paging, direct decode, or scheduling.
+The current `--solution ref` uses the Week 2 packed W4 projections and
+bypasses the experimental MLP schedule below.
 
-Use a separate 8K static sweep as a kernel diagnostic after the serving trace.
-It shows when query tiling begins to offset page-table overhead, but it does not
-measure request turnover, page reuse, or capacity. The
-[performance appendix](./appendix-performance.md) records the matched serving
-and long-context measurements. Long-context decode remains a Day 4 vector
-kernel workload; do not credit a prefill schedule with a decode gain.
+An earlier reference build used MLX for its ordinary projections and tried a
+course-owned MLP schedule for supported 256-token BF16 prefill chunks. Its
+gate, up and down projections reused each W4 weight tile across 64 rows
+instead of 32. On one M4 Pro with Qwen3-4B, with a fixed
+queue of eight prompts (8,417 prompt tokens in total) prefilled in 256-token
+chunks, whole-queue throughput was 2.38% higher with one decode slot and
+3.02% higher with four than in the previous version of the server, built
+before this schedule and the shared matrix-helper change that came with it.
+The comparison covers two historical builds. The results are medians over six paired runs each; five of the six one-slot pairs and all six
+four-slot pairs favored the schedule. Peak MLX allocation did not change, and
+in a separate check on a 640-token prompt the logits and K/V matched the
+previous version exactly. The measurement covers the whole queue, not the time to each request's first token, and it is
+one machine and one workload.
+
+FlashAttention should matter more as prompts get longer, but treat that as a
+hypothesis until a matched benchmark measures it. It does not replace Day 4's
+decode kernel: a one-token query has nothing to reuse across a query tile.
+
+For a sense of scale, here is an earlier run of the same command on an M4 Pro,
+made before Week 2 was rebuilt. All three rows sent projections to MLX in the
+same way:
+
+<div class="table-wrapper">
+<table>
+  <thead>
+    <tr><th scope="col">Storage / attention path</th><th scope="col">Prefill tok/s</th><th scope="col">Output tok/s</th><th scope="col">Decode tok/s</th><th scope="col">Requests/s</th><th scope="col">Peak KV</th><th scope="col">Avoidable KV copy</th></tr>
+  </thead>
+  <tbody>
+    <tr><th scope="row">Dense growth and reconstruction</th><td>711.18</td><td>35.23</td><td>57.59</td><td>0.469</td><td>1,096 MiB</td><td>209,532 MiB</td></tr>
+    <tr><th scope="row">Paged storage + dense gather</th><td>725.46</td><td>41.64</td><td>78.53</td><td>0.555</td><td>not a total peak</td><td>103,445 MiB</td></tr>
+    <tr><th scope="row">Direct paged attention</th><td>672.68</td><td>46.36</td><td>105.01</td><td>0.618</td><td>576 MiB</td><td>504 MiB</td></tr>
+  </tbody>
+</table>
+</div>
+
+Compared with dense serving in that run, direct paging was 5.4% slower on
+prefill, 31.6% faster on output and requests, and 82.3% faster on decode. It
+used 47.4% less peak K/V storage, and the K/V copying it could have avoided
+fell by 99.76%. The middle row's counter leaves out its temporary dense copy, so it is not
+a total peak. These are results for the whole server, so they mix paging,
+direct decode, allocation and scheduling; none of it is today's prefill kernel
+alone.
+
+With the same cached Qwen3-4B weights, a second check runs one long
+8,192-token prompt through the Week 2 model, the Week 3 model and MLX. It also measures the whole model, with one request and
+no pages being reused, so it says nothing about the scheduler or about
+today's kernel alone:
 
 ```bash
-pdm run bench-course-progression --offline --suite course \
+week3_result_root="$HOME/tiny-llm-week3-results"
+mkdir -p "$week3_result_root"
+week3_result_dir="$(mktemp -d "$week3_result_root/run-XXXXXX")"
+
+pdm run bench-course-progression --solution tiny_llm --offline --suite course \
   --variant week2 --variant week3 --variant mlx --model qwen3-4b \
   --input-len 8192 --output-len 2 --prefill-logits last \
   --warmup 1 --repeats 4 --cooldown-seconds 1 \
-  --json-output benchmark_results/m4-pro-qwen3-4b-week3-8k-mlx-0.32.0.json
+  --json-output "$week3_result_dir/8k-tiny-llm.json"
 ```
 
-| 8K static checkpoint | Prefill tok/s | Decode tok/s |
-|---|---:|---:|
-| Week 2 | 323.26 | 17.62 |
-| Complete Week 3 | 424.14 | 24.96 |
-| MLX | 594.21 | 25.24 |
+To compare with the reference solution, rerun with `--solution ref` and a new
+file name. The earlier run gave the table below. Its Week 2 row came from the
+older version of Week 2, so your `week2` row will not match it.
 
-The complete Week 3 prefill path is 31.2% faster than Week 2 and reaches 71.4%
-of MLX at this shape. Its decode row is the Day 4 vector schedule, not evidence
-for the tiled prefill kernel.
+<div class="table-wrapper">
+<table>
+  <thead>
+    <tr><th scope="col">8K static checkpoint</th><th scope="col">Prefill tok/s</th><th scope="col">Decode tok/s</th></tr>
+  </thead>
+  <tbody>
+    <tr><th scope="row">Week 2: your projection kernels</th><td>323.96</td><td>17.73</td></tr>
+    <tr><th scope="row">Week 3: MLX projections + your paged path</th><td>463.69</td><td>27.42</td></tr>
+    <tr><th scope="row">Full MLX</th><td>639.73</td><td>28.37</td></tr>
+  </tbody>
+</table>
+</div>
+
+In that run, Week 3 prefill was 43.1% faster than the older Week 2 and
+reached 72.5% of MLX's speed at this length. That older Week 2 is not today's
+`selected` checkpoint, so the 43.1% does not carry over. The decode column
+runs Day 4's kernel, not today's. The
+[performance appendix](./appendix-performance.md) has the full method and raw
+samples.
+
+> **Trace the implementation, not its names.** Copy the prompt below into GPT
+> or Claude after your behavior tests pass. This is learner guidance and is not
+> part of automated grading.
+>
+> ```text
+> Trace the actual control flow for Week 3 long-prefill paged attention. First determine whether the implementation stays in this repository or crosses into an external low-level library. For a repository implementation, start at the Python model call and follow native dispatch into Metal. For an external implementation, trace from the Python model call to the library boundary and record equivalent boundary evidence, including the call site, arguments, and selected backend. Determine whether BF16 queries with L > 8 and D == 128 reach the learner's optimized tiled or FlashAttention-equivalent implementation rather than the correctness fallback. Verify that short decode and unsupported or generic shapes retain correct fallback behavior. Cite file and line evidence for repository code and equivalent boundary evidence for external code, flag dead or unreachable paths, judge control flow rather than function or kernel names, and report findings only—do not modify files.
+> ```
 
 {{#include copyright.md}}

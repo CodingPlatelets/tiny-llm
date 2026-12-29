@@ -41,14 +41,19 @@ validation command, and a simple receipt log. Keeping those effects out of Day
 
 ## Files and Public Surface
 
+The published starter is the cumulative Day 9 declaration scaffold. Receipt,
+checkpoint, compaction, and later modules are therefore visible already, but
+their implementation work belongs to later chapters. Day 2 owns only the
+workspace relationships below.
+
 Implement the TODO bodies in:
 
 | File | Public names | Responsibility |
 | --- | --- | --- |
 | `src/tiny_llm/agent/workspace.py` | `ToolPolicy`, `Workspace` | Bound one directory and expose `list_files` plus `read_file`. |
-| `src/tiny_llm/agent/__init__.py` | Day 1 API plus `ToolPolicy`, `Workspace` | Make the cumulative checkpoint importable. |
+| `src/tiny_llm/agent/__init__.py` | Day 1 API plus `ToolPolicy`, `Workspace` | Complete the Day 2 exports within the final scaffold. |
 
-`ToolPolicy` has three fields, in order:
+The Day 2-owned prefix of `ToolPolicy` has three fields, in order:
 
 ```python
 root: Path
@@ -56,7 +61,7 @@ max_file_bytes: int = 64 * 1024
 max_list_entries: int = 200
 ```
 
-`Workspace` exposes:
+Day 2 implements this prefix of `Workspace`:
 
 - `available_tools`, always `{"list_files", "read_file"}`;
 - `resolve_path(raw, must_exist=True)`;
@@ -64,8 +69,9 @@ max_list_entries: int = 200
 - `read_file(raw)`; and
 - `execute(action)`.
 
-The starter declarations are the contract. Do not add write, command, approval,
-receipt, session, checkpoint, or rewind APIs yet.
+The starter declarations are the contract. Do not implement or depend on the
+visible write, command, approval, receipt, checkpoint, compaction, steering,
+evaluation, branching, or evidence-retrieval declarations yet.
 
 ## Task 1: Normalize One Workspace Root
 
@@ -159,67 +165,69 @@ Inspect `result.events`: the first two events contain the parsed tool actions
 and exact observations, and the third contains the final answer. The same tool
 result appears in the next model input as `Tool result:\n...`.
 
-## Run the Cumulative Checkpoint
+## Run the Day 2 Checkpoint
 
-From the repository root, run:
+From the repository root, run the cumulative learner checkpoint:
 
 ```bash
 pdm run test --week 4 --day 2
 ```
 
-This copies the cumulative Day 2 learner test into `tests/` and runs it against
-`tiny_llm`. Before you implement the TODOs, the implementation-dependent cases
-across six task groups are expected to fail. During course development, check
-the supplied implementation without copying the learner test:
+Before you implement the TODOs, the implementation-dependent cases across eight
+task groups are expected to fail. The command force-refreshes the supplied
+learner tests for Days 1 and 2, then runs both; completed Day 1 behavior should
+remain green. During course development, check the supplied implementation
+with the day-local maintainer command:
 
 ```bash
 pdm run test-refsol --week 4 --day 2
 ```
 
-The cumulative course-code guard compares the starter and reference public
+The course-code guard compares the starter and reference public
 signatures, dataclass fields, package exports, and solution-free method bodies.
 
-## Explore with a Real Model
+## Inspect the Supplied Fixture
 
-The scripted checkpoint above is the reproducible mechanics proof. This
-separate manual run is exploratory: a real model chooses the tools, so its
-wording and exact tool order may vary. Use only a disposable directory that
-contains no secrets or private source.
-
-The CLI defaults to `qwen3-4b` (`Qwen/Qwen3-4B-MLX-4bit`), whose cached weights
-use about 2 GiB; use that lower-resource option when needed. The recorded
-exploratory run below used `mlx-community/Qwen3-30B-A3B-4bit`, whose cached
-weights use about 16 GiB and require sufficient Apple unified memory. Model
-behavior and tool order vary with either choice. Both use the local MLX model
-path already used by this repository. You need macOS on Apple Silicon and the
-installed MLX dependencies. The first run downloads the selected weights from
-Hugging Face when they are not cached, so it also needs network access and the
-corresponding free disk space. If MLX is unavailable or the weights cannot be
-loaded, the command exits before the agent calls a workspace tool; it does not
-substitute scripted output.
-
-Create a tiny read-only workspace, then give the model one goal:
+From the checkout root after repository setup and `pdm run build-ext-ref`,
+run the scripted reference fixture.
 
 ```bash
-INSPECT_ROOT="$(mktemp -d)"
-mkdir "$INSPECT_ROOT/src"
-printf '%s\n' '# Pocket Weather' 'A tiny terminal forecast project.' > "$INSPECT_ROOT/README.md"
-printf '%s\n' 'def forecast(city):' '    return f"Sunny in {city}"' > "$INSPECT_ROOT/src/weather.py"
-
-pdm run agent -- --model mlx-community/Qwen3-30B-A3B-4bit --root "$INSPECT_ROOT" \
-  "Inspect this workspace and explain its purpose and the behavior implemented in its source file. Use the available workspace tools to gather evidence from both the project overview and the source file. Your first response must be one tool request, every response must contain exactly one JSON object, and you must not finish until you have read the source file."
+PDM_CHECK_UPDATE=false pdm run --skip pre_run agent -- --autoreject-fixture
 ```
 
-Watch the printed goal, model responses, parsed actions, and tool observations.
-There is no predefined action list: the model decides what to list and read
-before returning a final answer.
-The policy is read-only, so no approval prompt or receipt is expected. Compare
-the final answer with the actual disposable files:
+It starts in a fresh temporary directory containing only `app.py`. Look
+for `listed` and `read` in its JSON report to see the first two observations.
+The script continues with the fixed Day 3 edits and byte check. Run the
+Day 2 checkpoint tests to check your own implementation.
+
+## Try a Cached Week 2 Model
+
+The guarded interactive command starts with the same greeting file. The
+Week 2 engine reads its cached weights and uses the Day 1
+`generate_response()` helper with a fresh growing cache for each response.
+The guarded example uses the supplied implementation. For a manual
+run with your completed Weeks 1–2 and Day 1–2 code, pass `--root` and a
+task to the CLI.
+
+On macOS with Apple Silicon, download the Qwen3-4B weights during setup.
 
 ```bash
-find "$INSPECT_ROOT" -type f -print
-cat "$INSPECT_ROOT/README.md" "$INSPECT_ROOT/src/weather.py"
+pdm run hf download Qwen/Qwen3-4B-MLX-4bit
 ```
+
+Run the inspection from the checkout root. The fixture loads existing
+local weights and exposes only `list_files` and `read_file` in its
+temporary workspace.
+
+```bash
+PDM_CHECK_UPDATE=false pdm run --skip pre_run agent -- --inspect-fixture \
+  --model qwen3-4b
+```
+
+Look for `action> ... "tool": "read_file"`, the following `observation>`
+with the source text, then `fixture> observed the expected app.py bytes`
+and `finished>`. A final answer before the read exits with an error. If
+the local weights are missing, run the download command and retry.
 
 ## Checkpoint
 
@@ -229,5 +237,10 @@ enabling any effect tool.
 
 When this checkpoint is green, continue to [Day 3: Edit, Validate, and
 Record](week4-03-safe-editing.md).
+
+After all nine days are complete, the supplied deterministic capstone composes
+this read-only inspection with checkpointing, compaction, steering, evaluation,
+branching, and bounded evidence. That orchestration is a separate
+`week4-capstone` command, not part of the real-model `agent` CLI.
 
 {{#include copyright.md}}

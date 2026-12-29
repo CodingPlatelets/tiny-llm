@@ -1,8 +1,8 @@
 #include <metal_simdgroup>
 #include <metal_simdgroup_matrix>
 #include <metal_stdlib>
-#include "mlx/backend/metal/kernels/steel/attn/loader.h"
 #include "mlx/backend/metal/kernels/utils.h"
+#include "cooperative_matrix.h"
 
 using namespace metal;
 
@@ -18,63 +18,61 @@ inline ushort2 matrix_coord(ushort lane) {
     return ushort2(col, row);
 }
 
+// Keep the two lane-owned fragment values in ordinary vectors between MMA
+// calls. Construct matrix objects only at the hardware intrinsic boundary.
 template <typename T>
-inline void load_matrix(
-    thread simdgroup_matrix<T, MMA_SIZE, MMA_SIZE>& matrix,
-    threadgroup const T* source,
-    int row_stride,
-    ushort lane) {
+inline void load_matrix(thread vec<T, 2>& matrix, threadgroup const T* source,
+                        int row_stride, ushort lane) {
     const ushort2 coord = matrix_coord(lane);
-    matrix.thread_elements()[0] = source[coord.y * row_stride + coord.x];
-    matrix.thread_elements()[1] = source[coord.y * row_stride + coord.x + 1];
+    matrix[0] = source[coord.y * row_stride + coord.x];
+    matrix[1] = source[coord.y * row_stride + coord.x + 1];
 }
-
 template <int N>
-inline float row_max(
-    thread const simdgroup_matrix<float, MMA_SIZE, MMA_SIZE>* matrices) {
+inline float row_max(thread const float2* matrices) {
     float value = -INFINITY;
     for (int fragment_idx = 0; fragment_idx < N; fragment_idx++) {
-        const auto values = matrices[fragment_idx].thread_elements();
+        const auto values = matrices[fragment_idx];
         value = max(value, max(values[0], values[1]));
     }
     value = max(value, simd_shuffle_xor(value, ushort(1)));
     value = max(value, simd_shuffle_xor(value, ushort(8)));
     return value;
 }
-
 template <int N>
-inline float row_sum(
-    thread const simdgroup_matrix<float, MMA_SIZE, MMA_SIZE>* matrices) {
+inline float row_sum(thread const float2* matrices) {
     float value = 0.0f;
     for (int fragment_idx = 0; fragment_idx < N; fragment_idx++) {
-        const auto values = matrices[fragment_idx].thread_elements();
+        const auto values = matrices[fragment_idx];
         value += values[0] + values[1];
     }
     value += simd_shuffle_xor(value, ushort(1));
     value += simd_shuffle_xor(value, ushort(8));
     return value;
 }
-
-inline void clear_matrix(thread simdgroup_matrix<float, MMA_SIZE, MMA_SIZE>& matrix) {
-    matrix.thread_elements()[0] = 0.0f;
-    matrix.thread_elements()[1] = 0.0f;
+inline void clear_matrix(thread float2& matrix) {
+    matrix[0] = 0.0f;
+    matrix[1] = 0.0f;
 }
-
-inline void scale_matrix_rows(
-    thread simdgroup_matrix<float, MMA_SIZE, MMA_SIZE>& matrix,
-    float scale) {
-    matrix.thread_elements()[0] *= scale;
-    matrix.thread_elements()[1] *= scale;
+inline void scale_matrix_rows(thread float2& matrix, float scale) {
+    matrix[0] *= scale;
+    matrix[1] *= scale;
 }
-
 template <typename T>
-inline void matrix_multiply_accumulate(
-    thread simdgroup_matrix<float, MMA_SIZE, MMA_SIZE>& accumulator,
-    thread simdgroup_matrix<T, MMA_SIZE, MMA_SIZE>& left,
-    thread simdgroup_matrix<T, MMA_SIZE, MMA_SIZE>& right) {
+inline void matrix_multiply_accumulate(thread float2& accumulator,
+    thread vec<T, 2>& left, thread vec<T, 2>& right) {
+    simdgroup_matrix<float, MMA_SIZE, MMA_SIZE> previous;
     simdgroup_matrix<float, MMA_SIZE, MMA_SIZE> result;
-    simdgroup_multiply_accumulate(result, left, right, accumulator);
-    accumulator = result;
+    simdgroup_matrix<T, MMA_SIZE, MMA_SIZE> left_matrix;
+    simdgroup_matrix<T, MMA_SIZE, MMA_SIZE> right_matrix;
+    previous.thread_elements()[0] = accumulator[0];
+    previous.thread_elements()[1] = accumulator[1];
+    left_matrix.thread_elements()[0] = left[0];
+    left_matrix.thread_elements()[1] = left[1];
+    right_matrix.thread_elements()[0] = right[0];
+    right_matrix.thread_elements()[1] = right[1];
+    simdgroup_multiply_accumulate(result, left_matrix, right_matrix, previous);
+    accumulator[0] = result.thread_elements()[0];
+    accumulator[1] = result.thread_elements()[1];
 }
 
 }  // namespace
@@ -104,6 +102,20 @@ template <typename T>
 
 instantiate_kernel("paged_cache_update_f32", paged_cache_update_kernel, float);
 instantiate_kernel("paged_cache_update_bf16", paged_cache_update_kernel, bfloat16_t);
+
+// One grid row per live request; K and V each get their own dispatch.
+[[kernel]] void paged_cache_update_grouped_bf16(
+    device const ushort* values [[buffer(0)]],
+    device ushort* pages [[buffer(1)]],
+    constant const int4* records [[buffer(2)]],
+    uint2 position [[thread_position_in_grid]]) {
+    const int4 slot = records[position.y];
+    const uint head = position.x / 128u;
+    const uint column = position.x % 128u;
+    const uint source = uint(slot.x) * 1024u + position.x;
+    const uint target = ((uint(slot.y) * 8u + head) * 128u + uint(slot.z)) * 128u + column;
+    pages[target] = values[source];
+}
 
 template <typename T, int FIXED_D = 0>
 [[kernel]] void paged_attention_decode(
@@ -276,12 +288,12 @@ instantiate_kernel("paged_attention_decode_bf16_d128", paged_attention_decode, b
     constexpr int OUTPUT_FRAGMENTS = HEAD_DIM / MMA_SIZE;
     constexpr int SCORE_FRAGMENTS = BK / MMA_SIZE;
     constexpr float LOG2_E = 1.44269504089f;
-    using QBlockLoader = mlx::steel::BlockLoaderT<
-        bfloat, BQ, HEAD_DIM, LDQ, 1, 1, THREADS>;
-    using KBlockLoader = mlx::steel::BlockLoaderT<
-        bfloat, BK, HEAD_DIM, 1, LDK, 0, THREADS>;
-    using VBlockLoader = mlx::steel::BlockLoaderT<
-        bfloat, BK, HEAD_DIM, LDV, 1, 0, THREADS>;
+    using QBlockLoader = tiny_llm::CooperativeTileLoader<
+        bfloat, BQ, HEAD_DIM, LDQ, THREADS>;
+    using KBlockLoader = tiny_llm::CooperativeTileLoader<
+        bfloat, BK, HEAD_DIM, LDK, THREADS, true>;
+    using VBlockLoader = tiny_llm::CooperativeTileLoader<
+        bfloat, BK, HEAD_DIM, LDV, THREADS>;
 
     const int query_block = group_id.x;
     const int query_head = group_id.y;
@@ -301,21 +313,17 @@ instantiate_kernel("paged_attention_decode_bf16_d128", paged_attention_decode, b
     threadgroup bfloat kv_tile[KV_STORAGE];
     threadgroup int physical_pages[BK];
 
-    QBlockLoader q_loader(
+    const int live_queries = clamp(L - query_block * BQ, 0, BQ);
+    QBlockLoader::load(
         q_head + query_block * BQ * HEAD_DIM,
         HEAD_DIM,
         q_tile,
-        simd_gid,
-        lane);
-    const int live_queries = clamp(L - query_block * BQ, 0, BQ);
-    if (live_queries == BQ) {
-        q_loader.load_unsafe();
-    } else {
-        q_loader.load_safe(short2(HEAD_DIM, live_queries));
-    }
+        thread_idx,
+        live_queries,
+        HEAD_DIM);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    simdgroup_matrix<float, MMA_SIZE, MMA_SIZE> output[OUTPUT_FRAGMENTS];
+    float2 output[OUTPUT_FRAGMENTS];
     for (int output_fragment = 0; output_fragment < OUTPUT_FRAGMENTS; output_fragment++) {
         clear_matrix(output[output_fragment]);
     }
@@ -355,18 +363,14 @@ instantiate_kernel("paged_attention_decode_bf16_d128", paged_attention_decode, b
             const int page_offset =
                 ((physical_pages[0] * num_kv_heads + kv_head) * page_size +
                  tile_page_slot) * HEAD_DIM;
-            KBlockLoader k_loader(
+            const int live_keys = clamp(context - tile_start, 0, BK);
+            KBlockLoader::load(
                 key_pages + page_offset,
                 HEAD_DIM,
                 kv_tile,
-                simd_gid,
-                lane);
-            const int live_keys = clamp(context - tile_start, 0, BK);
-            if (live_keys == BK) {
-                k_loader.load_unsafe();
-            } else {
-                k_loader.load_safe(short2(HEAD_DIM, live_keys));
-            }
+                thread_idx,
+                live_keys,
+                HEAD_DIM);
         } else {
             for (int idx = thread_idx; idx < BK * HEAD_DIM; idx += THREADS) {
                 const int key = idx / HEAD_DIM;
@@ -385,22 +389,22 @@ instantiate_kernel("paged_attention_decode_bf16_d128", paged_attention_decode, b
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_matrix<float, MMA_SIZE, MMA_SIZE> scores[SCORE_FRAGMENTS];
+        float2 scores[SCORE_FRAGMENTS];
         for (int key_fragment = 0; key_fragment < SCORE_FRAGMENTS; key_fragment++) {
             clear_matrix(scores[key_fragment]);
         }
         for (int dim = 0; dim < HEAD_DIM; dim += MMA_SIZE) {
-            simdgroup_matrix<bfloat, MMA_SIZE, MMA_SIZE> q_fragment;
+            vec<bfloat, 2> q_fragment;
             load_matrix(q_fragment, q_tile + simd_gid * MMA_SIZE * LDQ + dim, LDQ, lane);
             for (int key_fragment = 0; key_fragment < SCORE_FRAGMENTS; key_fragment++) {
-                simdgroup_matrix<bfloat, MMA_SIZE, MMA_SIZE> k_fragment;
+                vec<bfloat, 2> k_fragment;
                 load_matrix(k_fragment, kv_tile + dim * LDK + key_fragment * MMA_SIZE, LDK, lane);
                 matrix_multiply_accumulate(scores[key_fragment], q_fragment, k_fragment);
             }
         }
 
         for (int key_fragment = 0; key_fragment < SCORE_FRAGMENTS; key_fragment++) {
-            thread auto& score_values = scores[key_fragment].thread_elements();
+            thread auto& score_values = scores[key_fragment];
             for (int element = 0; element < 2; element++) {
                 const int tile_key = key_fragment * MMA_SIZE + coord.x + element;
                 const int key = tile_start + tile_key;
@@ -422,7 +426,7 @@ instantiate_kernel("paged_attention_decode_bf16_d128", paged_attention_decode, b
             ? 0.0f
             : fast::exp2(running_max - new_max);
         for (int key_fragment = 0; key_fragment < SCORE_FRAGMENTS; key_fragment++) {
-            thread auto& score_values = scores[key_fragment].thread_elements();
+            thread auto& score_values = scores[key_fragment];
             for (int element = 0; element < 2; element++) {
                 score_values[element] = score_values[element] == -INFINITY || !finite_row
                     ? 0.0f
@@ -436,11 +440,11 @@ instantiate_kernel("paged_attention_decode_bf16_d128", paged_attention_decode, b
             scale_matrix_rows(output[output_fragment], previous_scale);
         }
 
-        simdgroup_matrix<bfloat, MMA_SIZE, MMA_SIZE> probabilities[SCORE_FRAGMENTS];
+        vec<bfloat, 2> probabilities[SCORE_FRAGMENTS];
         for (int key_fragment = 0; key_fragment < SCORE_FRAGMENTS; key_fragment++) {
-            const auto score_values = scores[key_fragment].thread_elements();
-            probabilities[key_fragment].thread_elements()[0] = bfloat(score_values[0]);
-            probabilities[key_fragment].thread_elements()[1] = bfloat(score_values[1]);
+            const auto score_values = scores[key_fragment];
+            probabilities[key_fragment][0] = bfloat(score_values[0]);
+            probabilities[key_fragment][1] = bfloat(score_values[1]);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -448,18 +452,14 @@ instantiate_kernel("paged_attention_decode_bf16_d128", paged_attention_decode, b
             const int page_offset =
                 ((physical_pages[0] * num_kv_heads + kv_head) * page_size +
                  tile_page_slot) * HEAD_DIM;
-            VBlockLoader v_loader(
+            const int live_keys = clamp(context - tile_start, 0, BK);
+            VBlockLoader::load(
                 value_pages + page_offset,
                 HEAD_DIM,
                 kv_tile,
-                simd_gid,
-                lane);
-            const int live_keys = clamp(context - tile_start, 0, BK);
-            if (live_keys == BK) {
-                v_loader.load_unsafe();
-            } else {
-                v_loader.load_safe(short2(HEAD_DIM, live_keys));
-            }
+                thread_idx,
+                live_keys,
+                HEAD_DIM);
         } else {
             for (int idx = thread_idx; idx < BK * HEAD_DIM; idx += THREADS) {
                 const int key = idx / HEAD_DIM;
@@ -480,7 +480,7 @@ instantiate_kernel("paged_attention_decode_bf16_d128", paged_attention_decode, b
 
         for (int output_fragment = 0; output_fragment < OUTPUT_FRAGMENTS; output_fragment++) {
             for (int key_fragment = 0; key_fragment < SCORE_FRAGMENTS; key_fragment++) {
-                simdgroup_matrix<bfloat, MMA_SIZE, MMA_SIZE> v_fragment;
+                vec<bfloat, 2> v_fragment;
                 load_matrix(
                     v_fragment,
                     kv_tile + key_fragment * MMA_SIZE * LDV + output_fragment * MMA_SIZE,
@@ -494,7 +494,7 @@ instantiate_kernel("paged_attention_decode_bf16_d128", paged_attention_decode, b
 
     if (query_valid) {
         for (int output_fragment = 0; output_fragment < OUTPUT_FRAGMENTS; output_fragment++) {
-            const auto output_values = output[output_fragment].thread_elements();
+            const auto output_values = output[output_fragment];
             for (int element = 0; element < 2; element++) {
                 const int dim = output_fragment * MMA_SIZE + coord.x + element;
                 out[n * L * HEAD_DIM + query_row * HEAD_DIM + dim] = running_sum == 0.0f
@@ -505,13 +505,14 @@ instantiate_kernel("paged_attention_decode_bf16_d128", paged_attention_decode, b
     }
 }
 
-[[kernel]] void paged_attention_scalar_f32(
-    device const float* q [[buffer(0)]],
-    device const float* key_pages [[buffer(1)]],
-    device const float* value_pages [[buffer(2)]],
+template <typename T>
+[[kernel]] void paged_attention_scalar(
+    device const T* q [[buffer(0)]],
+    device const T* key_pages [[buffer(1)]],
+    device const T* value_pages [[buffer(2)]],
     device const int* block_table [[buffer(3)]],
     device const int* context_lens [[buffer(4)]],
-    device float* out [[buffer(5)]],
+    device T* out [[buffer(5)]],
     constant const int& N [[buffer(6)]],
     constant const int& L [[buffer(7)]],
     constant const int& D [[buffer(8)]],
@@ -666,9 +667,26 @@ instantiate_kernel("paged_attention_decode_bf16_d128", paged_attention_decode, b
             const int dim = lane + output_idx * BK;
             if (dim < D) {
                 out[n * L * D + query_row * D + dim] = running_sum == 0.0f
-                    ? 0.0f
-                    : output_fragment[output_idx] / running_sum;
+                    ? T(0.0f)
+                    : T(output_fragment[output_idx] / running_sum);
             }
         }
+    }
+}
+
+instantiate_kernel("paged_attention_scalar_f32", paged_attention_scalar, float);
+instantiate_kernel("paged_attention_scalar_bf16", paged_attention_scalar, bfloat16_t);
+
+// Pack the two zero-origin BF16 page planes together, eight words per vector.
+kernel void paged_attention_decode_pack_bf16(
+    device const uint4 *keys [[buffer(0)]],
+    device const uint4 *values [[buffer(1)]],
+    device uint4 *packed_keys [[buffer(2)]],
+    device uint4 *packed_values [[buffer(3)]],
+    constant const uint &vectors [[buffer(4)]],
+    uint index [[thread_position_in_grid]]) {
+    if (index < vectors) {
+        packed_keys[index] = keys[index];
+        packed_values[index] = values[index];
     }
 }

@@ -13,6 +13,13 @@ from tqdm.auto import tqdm
 
 from model_names import shortcut_name_to_full_name
 
+from benches.bench_request_metrics import (
+    PEAK_MLX_SCOPE,
+    REQUEST_ELAPSED_SCOPE,
+    measure_request,
+    request_cache_capacity,
+)
+
 
 @dataclass
 class BenchRequest:
@@ -79,17 +86,30 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="run the Week 3 Day 4 dense-gather compatibility checkpoint",
     )
+    projection_mode = parser.add_mutually_exclusive_group()
+    projection_mode.add_argument(
+        "--week3-inherit-course-projections",
+        action="store_true",
+        help="use the default Week 2 course projections for Week 3",
+    )
+    projection_mode.add_argument(
+        "--week3-mlx-projections",
+        action="store_true",
+        help="explicit comparison with MLX quantized projections",
+    )
     parser.add_argument(
         "--week2-checkpoint",
         choices=(
             "kv-cache",
+            "packed-weights",
             "quantized-matvec",
-            "decode-attention",
+            "simd-matmul",
             "rmsnorm",
             "rope",
             "swiglu",
-            "simd-matmul",
-            "split-k",
+            "tiled-prefill",
+            "selected",
+            "capacity-cache",  # Legacy alias for kv-cache.
         ),
         help="run one cumulative Week 2 end-to-end checkpoint",
     )
@@ -160,15 +180,26 @@ def validate_args(args: argparse.Namespace) -> None:
         and args.device != "gpu"
         and (
             args.loader == "week3"
-            or (args.loader == "week2" and args.week2_checkpoint != "kv-cache")
+            or (
+                args.loader == "week2"
+                and (args.week2_checkpoint or "selected")
+                not in ("kv-cache", "capacity-cache")
+            )
         )
     ):
         raise ValueError(
-            "The completed Week 2 and Week 3 custom-kernel models are GPU-only; "
-            "use the Week 2 kv-cache checkpoint for the readable pre-kernel path"
+            "Week 3 and the Week 2 packed-weight checkpoints require GPU; "
+            "the Day 1 Week 2 checkpoints use the readable path"
         )
     if args.disable_paged_attention and args.loader != "week3":
         raise ValueError("--disable-paged-attention requires --loader week3")
+    if (args.week3_inherit_course_projections or args.week3_mlx_projections) and not (
+        args.loader == "week3" or (args.loader == "week2" and args.batch_decode)
+    ):
+        raise ValueError(
+            "Week 3 projection options require a Week 3 model or "
+            "the Week 3 batch scheduler"
+        )
 
 
 def load_solution_modules(solution: str):
@@ -278,8 +309,13 @@ def run_one_request_week2(
     model,
     request: BenchRequest,
     prefill_logits_to_keep: int | None = None,
+    cache_capacity: int | None = None,
 ) -> tuple[int, float, float]:
-    kv_cache = model.create_kv_cache()
+    kv_cache = (
+        model.create_kv_cache()
+        if cache_capacity is None
+        else model.create_kv_cache(capacity=cache_capacity)
+    )
     try:
         context = mx.array(request.prompt_token_ids, dtype=mx.int32)
         offset = 0
@@ -646,12 +682,22 @@ def main() -> None:
                 ] = not args.disable_paged_attention
             elif args.loader == "week2" and args.week2_checkpoint is not None:
                 dispatch_kwargs["checkpoint"] = args.week2_checkpoint
-            model = models.dispatch_model(
-                model_name,
-                mlx_model,
-                week=int(args.loader.removeprefix("week")),
-                **dispatch_kwargs,
-            )
+            if args.week3_mlx_projections:
+                dispatch_kwargs["use_mlx_quantized_linear"] = True
+            if (
+                args.loader == "week2"
+                and args.batch_decode
+                and not args.week3_mlx_projections
+                and not args.week3_inherit_course_projections
+            ):
+                model = models.dispatch_week3_batch_model(model_name, mlx_model)
+            else:
+                model = models.dispatch_model(
+                    model_name,
+                    mlx_model,
+                    week=int(args.loader.removeprefix("week")),
+                    **dispatch_kwargs,
+                )
 
             if args.batch_decode:
                 cache_factory = (
@@ -682,6 +728,9 @@ def main() -> None:
                         model,
                         request,
                         prefill_logits_to_keep=prefill_logits_to_keep,
+                        cache_capacity=request_cache_capacity(
+                            args.loader, args.week2_checkpoint, request
+                        ),
                     )
 
         requests = build_requests(
@@ -723,6 +772,8 @@ def main() -> None:
         total_prefill_time = 0.0
         total_decode_time = 0.0
         serving_metrics = None
+        request_peak_mlx_bytes = []
+        request_elapsed_seconds = 0.0
 
         t0 = perf_counter()
         if args.batch_decode:
@@ -743,12 +794,17 @@ def main() -> None:
             )
         else:
             for request in requests:
-                generated_tokens, prefill_time, decode_time = run_one_request(request)
+                result, request_elapsed, peak_bytes = measure_request(
+                    run_one_request, request, memory=mx
+                )
+                generated_tokens, prefill_time, decode_time = result
+                request_elapsed_seconds += request_elapsed
+                request_peak_mlx_bytes.append(peak_bytes)
                 total_generated_tokens += generated_tokens
                 total_decode_tokens += max(0, generated_tokens - 1)
                 total_prefill_time += prefill_time
                 total_decode_time += decode_time
-                elapsed = perf_counter() - t0
+                elapsed = request_elapsed_seconds
                 progress.update(1)
                 progress.set_postfix(
                     {
@@ -758,9 +814,15 @@ def main() -> None:
                         ),
                     }
                 )
-        total_time = perf_counter() - t0
+        total_time = (
+            perf_counter() - t0 if args.batch_decode else request_elapsed_seconds
+        )
         progress.close()
 
+    peak_mlx_bytes = max(request_peak_mlx_bytes, default=None)
+    if peak_mlx_bytes is not None:
+        print(f"Peak MLX allocation bytes: {peak_mlx_bytes}")
+        print(f"Peak MLX allocation scope: {PEAK_MLX_SCOPE}")
     total_model_tokens = total_prompt_tokens + total_generated_tokens
     print(
         f"Requests: {args.num_seqs}, Prompt tokens: {total_prompt_tokens}, "
@@ -834,6 +896,7 @@ def main() -> None:
                 "model": args.model,
                 "solution": args.solution,
                 "loader": args.loader,
+                "week2_checkpoint": args.week2_checkpoint,
                 "num_seqs": args.num_seqs,
                 "min_input_len": args.min_input_len,
                 "max_input_len": args.max_input_len,
@@ -857,6 +920,12 @@ def main() -> None:
             ],
             "metrics": {
                 "elapsed_seconds": total_time,
+                "elapsed_scope": (
+                    "batch wall time" if args.batch_decode else REQUEST_ELAPSED_SCOPE
+                ),
+                "request_peak_mlx_bytes": request_peak_mlx_bytes,
+                "peak_mlx_bytes": peak_mlx_bytes,
+                "peak_mlx_scope": PEAK_MLX_SCOPE if not args.batch_decode else None,
                 "output_tokens_per_second": safe_div(
                     total_generated_tokens, total_time
                 ),

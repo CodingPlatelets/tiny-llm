@@ -5,6 +5,11 @@ A coding agent needs a small control loop around that function: ask for one
 response, decide whether it is a final answer or an action, record what
 happened, and continue when an action produces an observation.
 
+Start with one prediction: if the model first requests a disabled tool and then
+returns malformed JSON, which requests reach the workspace, which errors enter
+the next model input, and which configured budget can stop the run first? The
+event trace at the end of this chapter lets you check every part of that answer.
+
 The model never edits a file directly. It emits text. Ordinary Python validates
 that text before handing a parsed action to a workspace object. This separation
 makes the loop deterministic to test even when no model weights are loaded.
@@ -22,6 +27,11 @@ session, or production scheduler.
 
 ## Files and Public Surface
 
+The repository is a final Day 9 declaration scaffold. Future agent modules and
+exports are already visible, but their implementation surfaces are not part of
+Day 1. Most later bodies are TODO stubs; Day 9 also contains one explicitly
+supplied constructor check. Implement only the following surfaces:
+
 Implement the TODO bodies in these Day 1 starter files:
 
 | File | Public names | Responsibility |
@@ -30,19 +40,14 @@ Implement the TODO bodies in these Day 1 starter files:
 | `src/tiny_llm/agent/protocol.py` | `AgentError`, `FinalAction`, `ToolAction`, `parse_action`, `build_system_prompt` | Represent and validate one final answer or one enabled tool request. |
 | `src/tiny_llm/agent/loop.py` | `AgentLimits`, `AgentEvent`, `AgentRun`, `run_agent` | Bound a run, propagate observations, and retain an inspectable trace. |
 
-`generate_response()` remains part of the public Day 1 surface even though the
-focused test uses scripted strings. It renders the messages with the course
-tokenizer, decodes at most `max_tokens` with a fresh cache, stops at EOS, and
-releases every cache in a `finally` block.
-
 Run the cumulative learner checkpoint from the repository root:
 
 ```bash
 pdm run test --week 4 --day 1
 ```
 
-This command copies the supplied Day 1 test into `tests/` before running it.
-Before you implement the TODOs, the implementation-dependent cases across nine
+The command force-refreshes the supplied Day 1 learner test before running it.
+Before you implement the TODOs, the implementation-dependent cases across ten
 task groups are expected to fail. No model download is required.
 
 Course maintainers can check the supplied implementation without copying the
@@ -169,12 +174,35 @@ with `context_limit` when it is too large. Count invalid actions and stop with
 `invalid_action_limit` when that budget is exhausted. Together with the step
 and repeated-action limits, every run has an explicit terminal reason.
 
+## Task 10: Generate One Response with the Week 2 Engine
+
+Implement `generate_response()` in `src/tiny_llm/agent/generation.py`.
+Apply the conversation template with the generation prompt and the supplied
+thinking flag. Encode the rendered prompt without adding special tokens.
+
+At each call, create a fresh cache with `cache_factory()` and set the offset
+to zero. Run the whole prompt first. Then feed one token at a time, increasing
+the offset by the number of input tokens just processed. Select the next token
+with argmax on the last row's logits. Stop at EOS or `max_tokens` and decode
+the collected tokens. Reject a nonpositive token budget and release every
+cache in a `finally` block.
+
+The Day 1 test uses a small model double to check prompt handling, offsets,
+EOS, token limits, and cache release. The interactive CLI uses the same
+helper with the Week 2 model and its growing cache. Day 2 links the guarded
+cached-model command.
+
 ## Checkpoint
 
 When Day 1 is green, inspect the focused test rather than only its final pass:
 confirm the initial system/user pair, one dispatched `read_file`, the exact
 observation in the next model input, the completed final event, and each
-budgeted stop reason.
+budgeted stop reason. Revisit your opening prediction: a disabled or malformed
+request must not reach the workspace, and the exact error must remain visible
+to the following model turn.
+
+This checkpoint checks the scripted protocol and loop and the
+`generate_response()` model/cache boundary.
 
 You now have a validated, bounded model → action → observation loop. Continue
 with [Day 2: Inspect a Workspace](week4-02-tools.md) to replace the fake tool

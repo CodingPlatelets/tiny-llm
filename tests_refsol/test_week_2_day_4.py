@@ -1,120 +1,195 @@
-"""Week 2 Day 4 fused-model-kernel tests."""
+"""Week 2 Day 4 SIMD-matrix prefill tests."""
 
-import inspect
 import importlib
+import sys
 
 import mlx.core as mx
 import pytest
 
-from tiny_llm_ref.basics import silu
-from tiny_llm_ref.layer_norm import RMSNorm
-from tiny_llm_ref.positional_encoding import RoPE
-from .tiny_llm_base import FastRMSNorm, FastRoPE, Qwen3ModelWeek2, swiglu
+from benches import (
+    bench,
+    bench_course_progression,
+    profile_week2_kernels,
+    week2_gpudebug,
+)
+from benches.bench_course_progression import WEEK2_VARIANTS
+from benches.profile_week2_kernels import DEFAULT_CASES
+from benches.week2_gpudebug import KNOWN_CHECKPOINTS
+from .tiny_llm_base import Qwen3ModelWeek2, quantized_matmul, quantized_matmul_vanilla
 from .utils import assert_allclose, tiny_qwen3_mlx_model
 
-implementation_package = FastRMSNorm.__module__.split(".")[0]
-week2_kernels = importlib.import_module(FastRMSNorm.__module__)
-week1_model = importlib.import_module(f"{implementation_package}.qwen3_week1")
-implementation_norm = importlib.import_module(f"{implementation_package}.layer_norm")
-implementation_rope = importlib.import_module(
-    f"{implementation_package}.positional_encoding"
-)
+
+def test_task_1_simd_matmul_checkpoint_runs_the_week2_engine():
+    fixture = tiny_qwen3_mlx_model()
+    tokens = mx.array([[1, 2, 3]], dtype=mx.int32)
+    with mx.stream(mx.gpu):
+        simd_model = Qwen3ModelWeek2(fixture, checkpoint="simd-matmul")
+        readable_model = Qwen3ModelWeek2(fixture, checkpoint="quantized-matvec")
+        simd_output = simd_model(tokens, 0, simd_model.create_kv_cache(capacity=3))
+        readable_output = readable_model(
+            tokens, 0, readable_model.create_kv_cache(capacity=3)
+        )
+        mx.eval(simd_output, readable_output)
+
+    assert simd_output.dtype == readable_output.dtype == mx.bfloat16
+    assert simd_output.shape == readable_output.shape
+    assert simd_output.shape[:2] == (1, 3)
+    assert_allclose(simd_output, readable_output, mx.bfloat16, atol=0.25, rtol=1e-2)
 
 
-def test_week2_fast_operators_are_course_owned():
-    source = inspect.getsource(week2_kernels)
-    assert "mx.fast" not in source
+def test_task_2_simdgroup_matmul_matches_readable_partial_tiles_gpu():
+    with mx.stream(mx.gpu):
+        inputs = mx.random.normal((10, 256)).astype(mx.bfloat16)
+        weight = mx.random.normal((97, 256)).astype(mx.bfloat16)
+        packed, scales, biases = mx.quantize(weight, group_size=128, bits=4)
+        tiled = quantized_matmul(
+            scales,
+            biases,
+            128,
+            4,
+            inputs,
+            packed,
+            transpose_b=True,
+            use_simdgroup=True,
+        )
+        readable = quantized_matmul_vanilla(
+            scales, biases, 128, 4, inputs, packed, transpose_b=True
+        )
+        assert tiled is not None, "implement the SIMD quantized_matmul learner seam"
+        assert_allclose(tiled, readable, mx.bfloat16, atol=0.25, rtol=1e-2)
 
 
-def test_fast_rms_norm_matches_week1_implementation():
-    x = mx.random.normal((2, 3, 16)).astype(mx.bfloat16)
-    weight = mx.random.normal((16,)).astype(mx.bfloat16)
-    expected = RMSNorm(16, weight, eps=1e-5)(x)
-    result = FastRMSNorm(16, weight, eps=1e-5)(x)
-    assert_allclose(result, expected, mx.bfloat16, atol=2e-2, rtol=2e-2)
+@pytest.mark.parametrize("seed", (0, 4))
+def test_task_3_simd_matmul_model_prefill_matches_readable_control_gpu(seed):
+    fixture = tiny_qwen3_mlx_model(seed=seed)
 
+    tokens = mx.array([list(range(1, 11))], dtype=mx.int32)
+    with mx.stream(mx.gpu):
+        simd_model = Qwen3ModelWeek2(fixture, checkpoint="simd-matmul")
+        readable_model = Qwen3ModelWeek2(fixture, checkpoint="quantized-matvec")
+        simd_output = simd_model(tokens, 0, simd_model.create_kv_cache(capacity=10))
+        readable_output = readable_model(
+            tokens, 0, readable_model.create_kv_cache(capacity=10)
+        )
+        mx.eval(simd_output, readable_output)
 
-@pytest.mark.parametrize("offsets", [3, [3, 7]])
-def test_fast_rope_matches_week1_implementation(offsets):
-    batch_size = 1 if isinstance(offsets, int) else len(offsets)
-    seq_len = 4
-    x = mx.random.normal((batch_size, seq_len, 2, 16)).astype(mx.bfloat16)
-    fast = FastRoPE(16, 32, base=10000)
-    readable = RoPE(16, 32, base=10000)
-    readable_offsets = (
-        slice(offsets, offsets + seq_len)
-        if isinstance(offsets, int)
-        else [slice(offset, offset + seq_len) for offset in offsets]
+    assert simd_output.dtype == readable_output.dtype == mx.bfloat16
+    assert simd_output.shape == readable_output.shape
+    assert_allclose(
+        simd_output,
+        readable_output,
+        mx.bfloat16,
+        atol=0.75,
+        rtol=5e-2,
+        message=f"fixture seed {seed}",
     )
-    result = fast(x, offsets)
-    expected = readable(x, readable_offsets)
-    assert_allclose(result, expected, mx.bfloat16, atol=2e-2, rtol=2e-2)
 
 
-def test_swiglu_matches_readable_expression():
-    gate = mx.random.normal((2, 4, 16)).astype(mx.bfloat16)
-    up = mx.random.normal((2, 4, 16)).astype(mx.bfloat16)
-    assert_allclose(swiglu(gate, up), silu(gate) * up, mx.bfloat16)
-
-
-def test_completed_day4_integrates_all_fused_model_kernels():
-    model = Qwen3ModelWeek2(tiny_qwen3_mlx_model(), checkpoint="swiglu")
-    layer = model.layers_inner[0]
-
-    assert isinstance(model.norm, FastRMSNorm)
-    assert isinstance(layer.input_layernorm, FastRMSNorm)
-    assert isinstance(layer.self_attn.rope, FastRoPE)
-    assert not layer.self_attn.use_decode_attention
-    assert layer.mlp.use_fast_swiglu
-
-
-def test_rmsnorm_checkpoint_does_not_enable_later_fast_kernels():
-    model = Qwen3ModelWeek2(tiny_qwen3_mlx_model(), checkpoint="rmsnorm")
-    layer = model.layers_inner[0]
-
-    assert isinstance(model.norm, FastRMSNorm)
-    assert isinstance(layer.input_layernorm, FastRMSNorm)
-    assert type(layer.self_attn.rope) is implementation_rope.RoPE
-    assert not layer.self_attn.use_decode_attention
-    assert not layer.mlp.use_fast_swiglu
-
-
-def test_rope_checkpoint_does_not_enable_swiglu_early():
-    model = Qwen3ModelWeek2(tiny_qwen3_mlx_model(), checkpoint="rope")
-    layer = model.layers_inner[0]
-
-    assert isinstance(model.norm, FastRMSNorm)
-    assert isinstance(layer.input_layernorm, FastRMSNorm)
-    assert isinstance(layer.self_attn.rope, FastRoPE)
-    assert not layer.self_attn.use_decode_attention
-    assert not layer.mlp.use_fast_swiglu
-
-
-def test_week1_keeps_readable_kernels():
-    hidden_size = 16
-    num_heads = 2
-    num_kv_heads = 1
-    head_dim = 8
-    attention = week1_model.Qwen3MultiHeadAttention(
-        hidden_size,
-        num_heads,
-        num_kv_heads,
-        head_dim,
-        mx.zeros((num_heads * head_dim, hidden_size)),
-        mx.zeros((num_kv_heads * head_dim, hidden_size)),
-        mx.zeros((num_kv_heads * head_dim, hidden_size)),
-        mx.zeros((hidden_size, num_heads * head_dim)),
-        mx.ones((head_dim,)),
-        mx.ones((head_dim,)),
+def test_day4_public_selectors_keep_simd_prefix():
+    model_module = importlib.import_module(Qwen3ModelWeek2.__module__)
+    checkpoints = (
+        "kv-cache",
+        "packed-weights",
+        "quantized-matvec",
+        "simd-matmul",
     )
-    assert type(attention.rope) is implementation_rope.RoPE
-    assert type(attention.q_norm) is implementation_norm.RMSNorm
-
-    mlp = week1_model.Qwen3MLP(
-        hidden_size,
-        hidden_size * 2,
-        mx.zeros((hidden_size * 2, hidden_size)),
-        mx.zeros((hidden_size * 2, hidden_size)),
-        mx.zeros((hidden_size, hidden_size * 2)),
+    assert model_module.WEEK2_CHECKPOINTS[:4] == checkpoints
+    assert KNOWN_CHECKPOINTS[:4] == checkpoints
+    assert DEFAULT_CASES[:4] == (
+        "kv-cache:decode:128",
+        "packed-weights:decode:128",
+        "quantized-matvec:decode:128",
+        "simd-matmul:prefill:128",
     )
-    assert mlp(mx.ones((1, 1, hidden_size))).shape == (1, 1, hidden_size)
+    assert [variant.key for variant in WEEK2_VARIANTS][:5] == [
+        "week1",
+        "week2-kv-cache",
+        "week2-packed-weights",
+        "week2-quantized-matvec",
+        "week2-simd-matmul",
+    ]
+
+
+def test_day4_model_free_cli_parsers(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bench",
+            "--solution",
+            "tiny_llm_ref",
+            "--loader",
+            "week2",
+            "--week2-checkpoint",
+            "simd-matmul",
+            "--model",
+            "qwen3-0.6b",
+            "--prefill-logits",
+            "last",
+        ],
+    )
+    bench_args = bench.parse_args()
+    bench.validate_args(bench_args)
+    assert bench_args.week2_checkpoint == "simd-matmul"
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "progression",
+            "--solution",
+            "ref",
+            "--suite",
+            "week2",
+            "--repeats",
+            "2",
+            "--variant",
+            "week2-quantized-matvec",
+            "--variant",
+            "week2-simd-matmul",
+            "--prefill-logits",
+            "last",
+        ],
+    )
+    assert bench_course_progression.parse_args().variant == [
+        "week2-quantized-matvec",
+        "week2-simd-matmul",
+    ]
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "profile",
+            "--solution",
+            "tiny_llm_ref",
+            "--case",
+            "simd-matmul:prefill:128",
+        ],
+    )
+    assert profile_week2_kernels.parse_args().case == [
+        profile_week2_kernels.ProfileCase("simd-matmul", "prefill", 128)
+    ]
+
+    capture = week2_gpudebug.build_parser().parse_args(
+        [
+            "capture",
+            "--solution",
+            "tiny_llm_ref",
+            "--model",
+            "qwen3-0.6b",
+            "--checkpoint",
+            "simd-matmul",
+            "--phase",
+            "prefill",
+            "--tokens",
+            "128",
+            "--trace",
+            "trace.gputrace",
+            "--metadata",
+            "metadata.json",
+            "--manifest",
+            "manifest.json",
+        ]
+    )
+    assert capture.checkpoint == "simd-matmul"

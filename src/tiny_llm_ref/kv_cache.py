@@ -148,7 +148,7 @@ class BatchingKvCache(TinyKvCache):
         mask_length: int | None = None,
         mask: mx.array | str | None = None,
     ) -> "PagedKvMetadata":
-        from .paged_kv_cache import PagedKvMetadata, TinyKvPagedCache
+        from .paged_kv_cache import PagedKvMetadata, TinyKvPagedCache, TinyKvPagedPool
 
         if len(keys.shape) != 4 or len(values.shape) != 4:
             raise ValueError("Batched K/V chunks must be 4D [B, H, S, D]")
@@ -188,13 +188,23 @@ class BatchingKvCache(TinyKvCache):
         context_lens = [0] * B
         max_pages = 0
         try:
+            grouped = (
+                type(self) is BatchingKvCache
+                and type(pool) is TinyKvPagedPool
+                and pool._try_update_warm_tails(active_caches, keys, values)
+            )
             for b, cache in active_caches:
-                cache.update_and_fetch_paged(
-                    keys[b : b + 1],
-                    values[b : b + 1],
-                    mask_length=mask_length,
-                    mask=mask,
-                )
+                if grouped:
+                    cache.page_lens[-1] += S
+                    cache.offset += S
+                    cache.paged_metadata(mask=mask)
+                else:
+                    cache.update_and_fetch_paged(
+                        keys[b : b + 1],
+                        values[b : b + 1],
+                        mask_length=mask_length,
+                        mask=mask,
+                    )
                 context_lens[b] = cache.offset
                 max_pages = max(max_pages, cache.num_pages)
             self.HD = (H, D)
@@ -244,10 +254,34 @@ class BatchingKvCache(TinyKvCache):
 
 
 class TinyKvFullCache(TinyKvCache):
-    def __init__(self):
+    """Request-local storage grown in chunks; capacity is an optional bound."""
+
+    def __init__(self, capacity: int | None = None, growth_step: int = 256):
+        if capacity is not None and (type(capacity) is not int or capacity < 0):
+            raise ValueError("capacity must be a non-negative integer or None")
+        if type(growth_step) is not int or growth_step <= 0:
+            raise ValueError("growth_step must be a positive integer")
         self.key_values = None
         self.offset = 0
+        self.capacity = capacity
+        self.growth_step = growth_step
+        self.logical_copy_bytes = 0
+        self.physical_growth_copy_bytes = 0
+        self.slice_write_bytes = 0
         self.growth_copy_bytes = 0
+
+    @property
+    def uses_capacity(self) -> bool:
+        """Whether the caller supplied a hard bound, not a growth policy."""
+        return self.capacity is not None
+
+    @property
+    def allocated_capacity(self) -> int:
+        return 0 if self.key_values is None else self.key_values[0].shape[2]
+
+    def _logical_key_values(self) -> tuple[mx.array, mx.array]:
+        keys, values = self.key_values
+        return keys[:, :, : self.offset], values[:, :, : self.offset]
 
     def update_and_fetch(
         self,
@@ -256,32 +290,65 @@ class TinyKvFullCache(TinyKvCache):
         mask_length: int | None = None,
         mask: mx.array | str | None = None,
     ) -> tuple[mx.array, mx.array, int, Optional[mx.array]]:
-        if self.key_values is None:
-            assert self.offset == 0
-            self.key_values = (key, value)
-            B, H, S, D = key.shape
-            self.offset = S
-            return key, value, self.offset, mask
+        if key.ndim != 4 or key.shape != value.shape or key.dtype != value.dtype:
+            raise ValueError(
+                "K/V chunks must have matching [B, H, S, D] shapes and dtype"
+            )
+        B, H, S, D = key.shape
+        end = self.offset + S
+        if self.capacity is not None and end > self.capacity:
+            raise ValueError(
+                f"KV cache capacity {self.capacity} exceeded by append ending at {end}"
+            )
+        if self.key_values is not None:
+            keys, values = self.key_values
+            if (
+                keys.shape != (B, H, self.allocated_capacity, D)
+                or keys.dtype != key.dtype
+            ):
+                raise ValueError("K/V chunk layout differs from the existing cache")
+        # All rejected appends above leave storage, offset and counters intact.
+        allocated = self.allocated_capacity
+        copied_bytes = 0
+        if self.key_values is None or end > allocated:
+            target = (
+                (end + self.growth_step - 1) // self.growth_step
+            ) * self.growth_step
+            if self.capacity is not None:
+                target = min(target, self.capacity)
+            zeros = mx.zeros((B, H, target - self.offset, D), dtype=key.dtype)
+            if self.key_values is None or self.offset == 0:
+                keys, values = zeros, mx.zeros_like(zeros)
+            else:
+                old_keys, old_values = self._logical_key_values()
+                copied_bytes = old_keys.nbytes + old_values.nbytes
+                keys = mx.concatenate([old_keys, zeros], axis=2)
+                values = mx.concatenate([old_values, mx.zeros_like(zeros)], axis=2)
         else:
-            B, H, S, D = key.shape
-            assert key.shape == value.shape
-            prev_keys, prev_values = self.key_values
-            assert prev_keys.shape == (B, H, self.offset, D)
-            assert prev_values.shape == (B, H, self.offset, D)
-            self.growth_copy_bytes += prev_keys.nbytes + prev_values.nbytes
-            new_keys = mx.concat([prev_keys, key], axis=2)
-            new_values = mx.concat([prev_values, value], axis=2)
-            self.key_values = (new_keys, new_values)
-            self.offset += S
-            return new_keys, new_values, self.offset, mask
+            keys, values = self.key_values
+        if S:
+            start = mx.array([self.offset])
+            keys = mx.slice_update(keys, key, start_indices=start, axes=(2,))
+            values = mx.slice_update(values, value, start_indices=start, axes=(2,))
+        self.key_values = (keys, values)
+        self.offset = end
+        # These count requested copies/writes, not observed GPU traffic or donation.
+        self.logical_copy_bytes += copied_bytes
+        self.physical_growth_copy_bytes += copied_bytes
+        self.growth_copy_bytes += copied_bytes
+        self.slice_write_bytes += key.nbytes + value.nbytes
+        keys, values = self._logical_key_values()
+        return keys, values, self.offset, mask
 
     def materialize(self):
         if self.key_values is not None:
             mx.eval(*self.key_values)
 
+    def reset(self):
+        """Drop the logical prefix while retaining allocated chunks for reuse."""
+        self.offset = 0
+
     def rewind(self, n: int):
+        if type(n) is not int or not 0 <= n <= self.offset:
+            raise ValueError("rewind length must be between zero and the cache length")
         self.offset -= n
-        self.key_values = (
-            self.key_values[0][:, :, : self.offset],
-            self.key_values[1][:, :, : self.offset],
-        )

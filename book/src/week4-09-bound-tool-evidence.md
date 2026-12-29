@@ -17,23 +17,28 @@ range to inspect from visible facts.
 
 ## Files You Implement
 
+This is the final declaration scaffold, so every earlier Week 4 module is
+already visible. Day 9 owns only the TODO bodies in the evidence adapter and
+its exports:
+
 | File | Public names | Responsibility |
 | --- | --- | --- |
 | `src/tiny_llm/agent/evidence.py` | `ArtifactRef`, `ArtifactStore`, `BoundedEvidenceWorkspace` | Store exact results, render bounded observations, and serve explicit ranges. |
-| `src/tiny_llm/agent/__init__.py` | the names above | Export the cumulative Day 9 API. |
+| `src/tiny_llm/agent/__init__.py` | the names above | Export the completed Day 9 declaration surface. |
 
 The protocol, loop, workspace, receipts, and Days 1–8 modules do not change.
 `BoundedEvidenceWorkspace` is a small adapter around the existing `Workspace`.
 
-Copy the Day 9 test into the learner workspace:
+Run the cumulative learner checkpoint:
 
 ```bash
-pdm run copy-test --week 4 --day 9
 pdm run test --week 4 --day 9
 ```
 
 Before you implement the TODOs, the implementation-dependent cases across six
-tasks are expected to fail; the shared constructor-validation cases already pass.
+tasks are expected to fail; the shared constructor-validation cases already
+pass. The command force-refreshes and runs all nine supplied Week 4 learner
+tests together.
 
 Use this command for the supplied implementation:
 
@@ -93,9 +98,11 @@ and return a compact JSON observation containing:
 
 The entire compact observation, including metadata and previews, must fit
 `max_inline_bytes`. Reduce previews at UTF-8 boundaries when the metadata needs
-more space. Require `max_range_bytes >= 4` so the default range can always hold
-one maximum-width UTF-8 code point. Never split a code point or silently replace
-one.
+more space. The supplied constructor already requires
+`max_range_bytes >= 4`, so the default range can always hold one maximum-width
+UTF-8 code point. Preserve that supplied rule; the remaining externalization
+and range behavior is learner-owned. Never split a code point or silently
+replace one.
 
 ## Task 3: Reuse the Existing Tool Protocol
 
@@ -151,6 +158,11 @@ exact diagnostic range -> final answer
 observation; the second contains only the selected range; the artifact file
 still matches the complete original result.
 
+Before running it, predict whether the first result stays inline or becomes an
+artifact, the omitted half-open byte interval, and the exact bytes returned by
+the model's range request. The first observation, artifact digest/file, and
+second observation must agree; a final model sentence is not the evidence.
+
 ## Task 6: Preserve the Workspace Contract
 
 Delegate `policy`, `available_tools`, and `modified_files` to the wrapped
@@ -162,9 +174,10 @@ learner does not need a second parser or a replacement generation interface.
 
 ## Manual Cached-Qwen Walkthrough
 
-Complete the Day 9 TODOs first. Create separate disposable workspace and
-artifact directories, put a large UTF-8 `build.log` in the workspace, and use
-the same local-model adapter as the exploratory Week 4 exercise:
+Complete the Day 9 TODOs first. The fragment creates separate disposable
+workspace and artifact directories and adds a large UTF-8 `build.log`.
+It calls `mlx_lm.generate` directly for model responses and uses the
+learner's Day 9 evidence workspace and agent loop.
 
 ```python
 import hashlib
@@ -224,10 +237,28 @@ for artifact_path in artifact_root.iterdir():
     print(artifact_path.name, len(data), hashlib.sha256(data).hexdigest())
 ```
 
+Create a fresh directory for the script.
+
+```bash
+DAY9_SCRIPT_DIR="$(mktemp -d)"
+```
+
+Save the fragment as `day9.py` in that directory. Run it from the checkout
+root with the checkout's source on the Python import path.
+
+```bash
+PYTHONPATH=src pdm run python "$DAY9_SCRIPT_DIR/day9.py"
+```
+
 Model choices vary. Inspect the actual first observation, requested artifact
 ID and range, returned bytes, final answer, and on-disk artifact digest. Do not
 use a workspace or artifact root containing secrets. After inspection, call
 `workspace_directory.cleanup()` and `artifact_directory.cleanup()`.
+
+Invalid or repeated model JSON is an ordinary bounded outcome: the loop may
+stop at its invalid-action or step budget without externalizing anything. That
+does not invalidate the deterministic checkpoint, and a successful manual run
+does not become a correctness or performance result.
 
 ## Checkpoint
 
@@ -238,5 +269,19 @@ loop.
 
 Day 9 does not summarize the result, stream concurrent chunks, retain artifacts
 for production, or add a network service.
+
+The focused checkpoint starts a standalone bounded-evidence loop. After it is
+green, run the composed product witness:
+
+```bash
+pdm run week4-capstone
+```
+
+The command uses the completed learner package in a disposable deterministic
+scenario. Its sorted JSON reports compaction accounting, both steered branches
+and their evaluations, the explicitly selected `validate-only` branch, and the
+exact E42 artifact range retrieved by identity. The reported token, reuse, and
+byte counts remain accounting evidence; they do not prove latency, throughput,
+quality, or memory-capacity improvement.
 
 {{#include copyright.md}}

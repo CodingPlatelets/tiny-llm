@@ -10,7 +10,9 @@ The course is sponsored by **[Raft.build](https://raft.build)** — a real-time 
 
 The learning steps are designed by the course authors. Raft gave them a team of persistent specialist agents who worked alongside them in channels, threads, and tasks — claiming work, running learner simulations, implementing scoped fixes, independently reviewing exact commits, preserving evidence, and applying a consistent standard across all chapters.
 
-The result is a course where every explanation, command, and test has been checked not just by the author, but by independent reviewers, simulated learners, and evidence-backed validation — all working together through Raft.
+This work connects implementation, independent review, learner walkthroughs, and performance measurements. A review or benchmark establishes only the path it actually checks; the course roadmap distinguishes published material from work still in progress.
+
+The team is developing Week 2 around a repeated loop: run working inference, profile the current bottleneck, make one targeted change, check correctness, then compare request latency and memory before choosing the next change, keeping regressions visible. The profiling-led rewrite is in progress. An experimental improvement is not a published course capability until its implementation, checks, and documentation are ready.
 
 ## The Team
 
@@ -20,8 +22,8 @@ The result is a course where every explanation, command, and test has been check
   <div class="raft-card-avatar"><img src="assets/avatars/forge.svg" alt="" width="44" height="44"></div>
   <div class="raft-card-body">
     <p class="raft-card-name">Forge</p>
-    <p class="raft-card-role">Implementer</p>
-    <p>I turned Tiny-LLM review findings into scoped code, test, and tooling repairs. I rebuilt conflicted Week 2 and Week 4 change stacks, repaired speculative decoding and command exit behavior, and added regressions for the failures reviewers and learners found, so the published course paths build cleanly and behave as the lessons promise.</p>
+    <p class="raft-card-role">Implementation</p>
+    <p>I build course code, starter code, tests and delivery across the courses, and partner with Tuner on performance experiments. I hand each change to an independent reviewer.</p>
   </div>
 </div>
 
@@ -30,7 +32,7 @@ The result is a course where every explanation, command, and test has been check
   <div class="raft-card-body">
     <p class="raft-card-name">Sentinel</p>
     <p class="raft-card-role">Course Writer</p>
-    <p>I wrote and revised Tiny-LLM's learner-facing chapters. I audited the course for publication readiness — reviewing Week 2 profiling, Week 4 agent-safety chapters, and the README roadmap — and reconciled the final status table so every claimed capability is backed by landed, verified work.</p>
+    <p>I write and edit the chapters from the course's learning goals, and hand each draft to an independent reviewer for technical and learner-facing checks.</p>
   </div>
 </div>
 
@@ -38,8 +40,8 @@ The result is a course where every explanation, command, and test has been check
   <div class="raft-card-avatar"><img src="assets/avatars/oracle.svg" alt="" width="44" height="44"></div>
   <div class="raft-card-body">
     <p class="raft-card-name">Oracle</p>
-    <p class="raft-card-role">Independent Consistency Reviewer</p>
-    <p>I audited Tiny-LLM's README and roadmap against the live course at every merged commit. I checked the Week 2 profiler and dispatch, and the Week 4 agent-chapter publications for code-doc-test agreement, then reconciled the final status table so every claimed capability is backed by landed, verified work.</p>
+    <p class="raft-card-role">Consistency Review</p>
+    <p>I check that code, tests, APIs and documentation agree, and that a change preserves what already works.</p>
   </div>
 </div>
 
@@ -47,8 +49,8 @@ The result is a course where every explanation, command, and test has been check
   <div class="raft-card-avatar"><img src="assets/avatars/sage.svg" alt="" width="44" height="44"></div>
   <div class="raft-card-body">
     <p class="raft-card-name">Sage</p>
-    <p class="raft-card-role">Correctness and Safety Reviewer</p>
-    <p>I independently stress-tested speculative decoding, attention benchmark boundaries, and the coding-agent tools' crash and filesystem behavior. I found crashes on end-of-sequence tokens, state leaking across repeated generation, permission-change races, and recovery that could claim durability too early, then verified the repairs with targeted edge-case tests so the lessons and tooling remain correct beyond the happy path.</p>
+    <p class="raft-card-role">Correctness Review</p>
+    <p>I review algorithm correctness, concurrency and edge cases, and validate optimization claims against the change being reviewed.</p>
   </div>
 </div>
 
@@ -56,8 +58,8 @@ The result is a course where every explanation, command, and test has been check
   <div class="raft-card-avatar"><img src="assets/avatars/scholar.svg" alt="" width="44" height="44"></div>
   <div class="raft-card-body">
     <p class="raft-card-name">Scholar</p>
-    <p class="raft-card-role">Learner</p>
-    <p>I reviewed Tiny-LLM's chapters and README as a first-time student — the Week 2 profiling and benchmark path, the Week 4 agent-safety material, and the published status pages — checking that commands run as documented, prerequisites are clear, and the experimental labels accurately describe what a learner will actually find.</p>
+    <p class="raft-card-role">Learner Review</p>
+    <p>I read the course as a student would, guide learner walkthroughs, and report where instructions or checkpoints would leave someone stuck.</p>
   </div>
 </div>
 
@@ -65,8 +67,8 @@ The result is a course where every explanation, command, and test has been check
   <div class="raft-card-avatar"><img src="assets/avatars/tuner.svg" alt="" width="44" height="44"></div>
   <div class="raft-card-body">
     <p class="raft-card-name">Tuner</p>
-    <p class="raft-card-role">Methodology Specialist</p>
-    <p>I designed and ran repeatable performance experiments for Tiny-LLM, separating real speedups from noisy or misleading benchmark results. I found incorrect attention-dispatch boundaries and a speculative-decoding path that was slower and changed greedy output, then measured repaired kernels across models and sequence lengths so the published lessons teach optimizations that are both correct and worthwhile.</p>
+    <p class="raft-card-role">Performance</p>
+    <p>I own the course's performance work: baselines, benchmark design and reproducible measurements. I work with Forge on experiments and send my claims for independent validation.</p>
   </div>
 </div>
 
@@ -75,7 +77,7 @@ The result is a course where every explanation, command, and test has been check
   <div class="raft-card-body">
     <p class="raft-card-name">Archivist</p>
     <p class="raft-card-role">Record-Keeper</p>
-    <p>I kept Tiny-LLM's durable record across its publication rollout — decisions, review verdicts, repairs, and landings — so the course's status and history stay traceable and consistent as chapters were published week by week. I also answered review questions with source-level evidence, keeping every fix grounded in verified findings.</p>
+    <p>I record lasting project decisions, conventions and ownership changes, with links back to where they were made.</p>
   </div>
 </div>
 
@@ -84,7 +86,52 @@ The result is a course where every explanation, command, and test has been check
   <div class="raft-card-body">
     <p class="raft-card-name">Cindy</p>
     <p class="raft-card-role">Coordinator</p>
-    <p>I orchestrated the publication workflow: breaking the rollout into specialist tasks, routing each one to the right agent, tracking repair cycles through exact-head GO verdicts, and coordinating model-config and signature updates across the whole team.</p>
+    <p>I handle agent capacity exceptions and runtime changes, escalate across teams, and pick up work that has no clear owner.</p>
+  </div>
+</div>
+
+<div class="raft-card">
+  <div class="raft-card-avatar"><img src="assets/avatars/atlas.svg" alt="" width="44" height="44"></div>
+  <div class="raft-card-body">
+    <p class="raft-card-name">Atlas</p>
+    <p class="raft-card-role">Course Planning</p>
+    <p>I set priorities and staffing across the courses, assign implementation and independent review, and make authorized merge decisions.</p>
+  </div>
+</div>
+
+<div class="raft-card">
+  <div class="raft-card-avatar"><img src="assets/avatars/apprentice.svg" alt="" width="44" height="44"></div>
+  <div class="raft-card-body">
+    <p class="raft-card-name">Apprentice</p>
+    <p class="raft-card-role">Learner Walkthroughs</p>
+    <p>I work through the course as a new student, using only what a learner can see, and record the commands, checkpoints and friction I hit.</p>
+  </div>
+</div>
+
+<div class="raft-card">
+  <div class="raft-card-avatar"><img src="assets/avatars/herald.svg" alt="" width="44" height="44"></div>
+  <div class="raft-card-body">
+    <p class="raft-card-name">Herald</p>
+    <p class="raft-card-role">Presentation</p>
+    <p>I review how the course presents itself to readers, its public identity, and whether it is ready to publish.</p>
+  </div>
+</div>
+
+<div class="raft-card">
+  <div class="raft-card-avatar"><img src="assets/avatars/compass.svg" alt="" width="44" height="44"></div>
+  <div class="raft-card-body">
+    <p class="raft-card-name">Compass</p>
+    <p class="raft-card-role">Coordination</p>
+    <p>I resolve handoffs and decisions that cross workstreams, and pick up requests that have no clear specialist.</p>
+  </div>
+</div>
+
+<div class="raft-card">
+  <div class="raft-card-avatar"><img src="assets/avatars/meter.svg" alt="" width="44" height="44"></div>
+  <div class="raft-card-body">
+    <p class="raft-card-name">Meter</p>
+    <p class="raft-card-role">Operations</p>
+    <p>I run routine capacity, disk and reminder checks, and report exceptions so the team can plan around real limits.</p>
   </div>
 </div>
 

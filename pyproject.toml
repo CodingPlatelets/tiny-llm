@@ -1,24 +1,25 @@
 [build-system]
-requires = ["pdm-backend"]
+requires = ["pdm-backend==2.5.0"]
 build-backend = "pdm.backend"
 
 [project]
-name = "tiny-llm"
+name = "tiny-llm-course"
 version = "0.1.0"
-requires-python = ">=3.10, <3.13"
+requires-python = ">=3.12, <3.15"
 readme = "README.md"
 dependencies = [
-    "mlx>=0.32.0",
-    "torch>=2.6.0",
+    "mlx>=0.32.4",
+    "torch>=2.13.0,<2.14",
     "torchtune>=0.6.1",
-    "torchao>=0.10.0",
-    "mlx-lm>=0.31.3",
-    "numpy>=2.2.4",
+    # TorchTune 0.6.1 imports the NF4 module path that moved in TorchAO 0.18.
+    "torchao>=0.17.0,<0.18",
+    "mlx-lm>=0.32.2,<0.33",
+    "numpy>=2.2.6",
     "pytest>=8.3.5",
     "ruff>=0.11.6",
     # this should not usually appear in a project dependency list but we add it to simplify the setup process
     "setuptools>=62",
-    "nanobind==2.13.0",
+    "nanobind==3.1.0",
     "pytest-benchmark>=5.1.0",
 ]
 
@@ -41,6 +42,9 @@ main-week3.cmd = "python main.py --loader week3"
 bench.cmd = "python -m benches.bench"
 bench-week2-operators.cmd = "python -m benches.bench_week2_operators"
 profile-week2-kernels.cmd = "python -m benches.profile_week2_kernels"
+capture-week2.cmd = "python -m benches.week2_gpudebug capture"
+reduce-week2-gpudebug.cmd = "python -m benches.week2_gpudebug reduce"
+source-costs-week2.cmd = "python -m benches.week2_source_costs"
 bench-course-progression.cmd = "python -m benches.bench_course_progression"
 bench-week2-progression.cmd = "python -m benches.bench_course_progression --suite week2"
 bench-serving-progression.cmd = "python -m benches.bench_serving_progression"
@@ -49,7 +53,7 @@ bench-week3-attention.cmd = "python -m benches.bench_week3_attention"
 bench-long-context-attention.cmd = "python -m benches.bench_long_context_attention"
 batch-main.cmd = "python batch-main.py"
 agent = { cmd = "python agent.py", env = { PYTHONPATH = "src" } }
-evaluate-agent.cmd = "python evaluate-agent.py"
+week4-capstone = { cmd = "python week4-capstone.py", env = { PYTHONPATH = "src" } }
 test.cmd = "python scripts/dev-tools.py test"
 check-installation.cmd = "python scripts/check-installation.py"
 test-refsol.cmd = "python scripts/dev-tools.py test-refsol"

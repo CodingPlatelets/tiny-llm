@@ -1,170 +1,203 @@
-"""Week 2 Day 5 decode-attention tests."""
+"""Week 2 Day 5 compact model-primitive tests."""
 
-from math import prod
+import importlib
+import sys
 
 import mlx.core as mx
 import pytest
 
-from tiny_llm_ref.attention import scaled_dot_product_attention_grouped
-from .tiny_llm_base import (
-    FastRMSNorm,
-    FastRoPE,
-    Qwen3ModelWeek2,
-    decode_attention_custom,
-    scaled_dot_product_attention,
+from benches import (
+    bench,
+    bench_course_progression,
+    profile_week2_kernels,
+    week2_gpudebug,
 )
-
+from benches.bench_course_progression import WEEK2_VARIANTS
+from benches.profile_week2_kernels import DEFAULT_CASES
+from benches.week2_gpudebug import KNOWN_CHECKPOINTS
+from .tiny_llm_base import FastRMSNorm, FastRoPE, Qwen3ModelWeek2, swiglu
 from .utils import assert_allclose, tiny_qwen3_mlx_model
 
 
-def test_model_integrates_decode_attention_after_fast_kernels():
-    model = Qwen3ModelWeek2(tiny_qwen3_mlx_model(), checkpoint="decode-attention")
-    layer = model.layers_inner[0]
+def test_task_1_register_cached_rmsnorm_matches_readable_operator():
+    x = mx.random.normal((2, 3, 16)).astype(mx.bfloat16)
+    weight = mx.random.normal((16,)).astype(mx.bfloat16)
+    result = FastRMSNorm(16, weight, eps=1e-5)(x)
+    expected = mx.fast.rms_norm(x, weight, 1e-5)
 
-    assert layer.self_attn.use_decode_attention
-    assert isinstance(layer.input_layernorm, FastRMSNorm)
-    assert isinstance(layer.self_attn.rope, FastRoPE)
-    assert layer.mlp.use_fast_swiglu
-
-
-def test_model_uses_decode_attention_only_through_measured_context(monkeypatch):
-    module = __import__(Qwen3ModelWeek2.__module__, fromlist=["unused"])
-    readable_attention = module.scaled_dot_product_attention_grouped
-    calls = []
-
-    def record_custom(query, key, value, scale, mask):
-        calls.append(("custom", key.shape[-2]))
-        return mx.zeros_like(query)
-
-    def record_readable(query, key, value, scale, mask):
-        calls.append(("readable", key.shape[-2]))
-        return readable_attention(query, key, value, scale, mask)
-
-    monkeypatch.setattr(module, "decode_attention_custom", record_custom)
-    monkeypatch.setattr(module, "scaled_dot_product_attention_grouped", record_readable)
-
-    cases = (
-        (0, 1, "custom", 1),
-        (29, 2, "custom", 31),
-        (126, 2, "custom", 128),
-        (254, 2, "custom", 256),
-        (256, 1, "readable", 257),
-        (253, 3, "readable", 256),
-        (248, 8, "readable", 256),
-    )
-    for prefix_length, query_length, expected_path, expected_context in cases:
-        model = Qwen3ModelWeek2(tiny_qwen3_mlx_model(), checkpoint="decode-attention")
-        attention = model.layers_inner[0].self_attn
-        cache = model.create_kv_cache()[0]
-        hidden = model.hidden_size
-        if prefix_length:
-            mx.eval(
-                attention(
-                    mx.zeros((1, prefix_length, hidden), dtype=model.precision),
-                    0,
-                    cache,
-                )
-            )
-        calls.clear()
-        mx.eval(
-            attention(
-                mx.zeros((1, query_length, hidden), dtype=model.precision),
-                prefix_length,
-                cache,
-            )
-        )
-        assert calls == [(expected_path, expected_context)]
-
-
-def test_model_keeps_explicit_masks_on_readable_path(monkeypatch):
-    model = Qwen3ModelWeek2(tiny_qwen3_mlx_model(), checkpoint="decode-attention")
-    attention = model.layers_inner[0].self_attn
-    cache = model.create_kv_cache()[0]
-    module = __import__(Qwen3ModelWeek2.__module__, fromlist=["unused"])
-    readable_attention = module.scaled_dot_product_attention_grouped
-    calls = []
-
-    def reject_custom(*args, **kwargs):
-        pytest.fail("explicit masks must not use the bounded decode kernel")
-
-    def record_readable(query, key, value, scale, mask):
-        calls.append(key.shape[-2])
-        return readable_attention(query, key, value, scale, mask)
-
-    monkeypatch.setattr(module, "decode_attention_custom", reject_custom)
-    monkeypatch.setattr(module, "scaled_dot_product_attention_grouped", record_readable)
-
-    hidden = mx.zeros((1, 1, model.hidden_size), dtype=model.precision)
-    mask = mx.zeros((1, 1, 1, 1), dtype=mx.float32)
-    mx.eval(attention(hidden, 0, cache, mask))
-
-    assert calls == [1]
-
-
-def test_fast_attention_matches_grouped_attention():
-    query = mx.random.normal((2, 4, 3, 16)).astype(mx.bfloat16)
-    key = mx.random.normal((2, 2, 5, 16)).astype(mx.bfloat16)
-    value = mx.random.normal((2, 2, 5, 16)).astype(mx.bfloat16)
-    mask = mx.broadcast_to(
-        mx.array([0, 0, 0, 0, -mx.inf], dtype=mx.bfloat16), (2, 1, 3, 5)
-    )
-    scale = 16**-0.5
-    result = scaled_dot_product_attention(query, key, value, scale, mask)
-    expected = scaled_dot_product_attention_grouped(query, key, value, scale, mask)
-    assert result.shape == query.shape
-    assert result.dtype == mx.bfloat16
+    assert result is not None, "implement the FastRMSNorm learner seam"
+    assert result.shape == expected.shape
+    assert result.dtype == expected.dtype == mx.bfloat16
     assert_allclose(result, expected, mx.bfloat16, atol=2e-2, rtol=2e-2)
 
 
-def test_custom_metal_attention_matches_qwen_boundary_sweep():
-    head_dim = 128
-    query_heads = 4
-    shapes = (
-        *((1, context) for context in (1, 31, 32, 127, 128, 129, 255, 256)),
-        *((8, context) for context in (8, 31, 32, 127, 128, 129, 255, 256)),
+def test_task_2_rope_matches_readable_operator():
+    x = mx.random.normal((2, 4, 2, 16)).astype(mx.bfloat16)
+    actual = FastRoPE(16, 32, base=10000)(x, [3, 7])
+    expected = mx.fast.rope(
+        x.transpose(0, 2, 1, 3),
+        16,
+        traditional=False,
+        base=10000,
+        scale=1.0,
+        offset=mx.array([3, 7], dtype=mx.int32),
+    ).transpose(0, 2, 1, 3)
+
+    assert actual is not None, "implement the FastRoPE learner seam"
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype == mx.bfloat16
+    assert_allclose(actual, expected, mx.bfloat16, atol=2e-2, rtol=2e-2)
+
+
+def test_task_3_swiglu_matches_readable_operator():
+    gate = mx.random.normal((2, 4, 16)).astype(mx.bfloat16)
+    up = mx.random.normal((2, 4, 16)).astype(mx.bfloat16)
+    actual = swiglu(gate, up)
+    expected = gate * mx.sigmoid(gate) * up
+
+    assert actual is not None, "implement the SwiGLU learner seam"
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype == mx.bfloat16
+    assert_allclose(actual, expected, mx.bfloat16, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("seed", (0, 4))
+def test_task_4_primitive_checkpoints_compose_public_model(seed):
+    fixture = tiny_qwen3_mlx_model(seed=seed)
+
+    tokens = mx.array([list(range(1, 11))], dtype=mx.int32)
+    outputs = []
+    for checkpoint in ("simd-matmul", "rmsnorm", "rope", "swiglu"):
+        model = Qwen3ModelWeek2(fixture, checkpoint=checkpoint)
+        output = model(tokens, 0, model.create_kv_cache(capacity=10))
+        mx.eval(output)
+        assert output.dtype == mx.bfloat16
+        assert output.shape[:2] == (1, 10)
+        outputs.append(output)
+
+    assert all(output.shape == outputs[0].shape for output in outputs)
+    for earlier, later in zip(outputs, outputs[1:]):
+        assert_allclose(
+            later,
+            earlier,
+            mx.bfloat16,
+            atol=0.5,
+            rtol=2e-2,
+            message=f"fixture seed {seed}",
+        )
+
+
+def test_day5_public_selectors_remain_the_prefix_of_day5():
+    model_module = importlib.import_module(Qwen3ModelWeek2.__module__)
+    checkpoints = (
+        "kv-cache",
+        "packed-weights",
+        "quantized-matvec",
+        "simd-matmul",
+        "rmsnorm",
+        "rope",
+        "swiglu",
     )
-
-    def fixture(shape, phase):
-        values = mx.sin(
-            mx.arange(prod(shape), dtype=mx.float32) * 0.017 + phase
-        ).reshape(shape)
-        return values.astype(mx.bfloat16)
-
-    for query_length, context_length in shapes:
-        for gqa_ratio in (1, 4):
-            kv_heads = query_heads // gqa_ratio
-            query = fixture((1, query_heads, query_length, head_dim), 0.1)
-            key = fixture((1, kv_heads, context_length, head_dim), 0.7)
-            value = fixture(key.shape, 1.3)
-            explicit_mask = mx.where(
-                mx.arange(context_length) % 5 == 0,
-                mx.array(-2.0, dtype=mx.float32),
-                mx.array(0.0, dtype=mx.float32),
-            ).reshape(1, 1, 1, context_length)
-
-            for mask in ("causal", explicit_mask):
-                result = decode_attention_custom(
-                    query, key, value, head_dim**-0.5, mask
-                )
-                expected = scaled_dot_product_attention_grouped(
-                    query, key, value, head_dim**-0.5, mask
-                )
-                assert result.shape == query.shape
-                assert_allclose(
-                    result,
-                    expected,
-                    mx.bfloat16,
-                    atol=3e-2,
-                    rtol=3e-2,
-                    message=(
-                        f"L={query_length}, S={context_length}, "
-                        f"GQA={gqa_ratio}, mask={type(mask).__name__}"
-                    ),
-                )
+    assert model_module.WEEK2_CHECKPOINTS[:7] == checkpoints
+    assert KNOWN_CHECKPOINTS[:7] == checkpoints
+    assert DEFAULT_CASES[:7] == (
+        "kv-cache:decode:128",
+        "packed-weights:decode:128",
+        "quantized-matvec:decode:128",
+        "simd-matmul:prefill:128",
+        "rmsnorm:decode:128",
+        "rope:decode:128",
+        "swiglu:decode:128",
+    )
+    assert [variant.key for variant in WEEK2_VARIANTS][:8] == [
+        "week1",
+        "week2-kv-cache",
+        "week2-packed-weights",
+        "week2-quantized-matvec",
+        "week2-simd-matmul",
+        "week2-rmsnorm",
+        "week2-rope",
+        "week2-swiglu",
+    ]
 
 
-def test_custom_metal_attention_rejects_unknown_string_mask():
-    query = mx.zeros((1, 4, 1, 128), dtype=mx.bfloat16)
-    key = mx.zeros((1, 1, 1, 128), dtype=mx.bfloat16)
-    with pytest.raises(ValueError, match="unsupported attention mask"):
-        decode_attention_custom(query, key, key, 128**-0.5, "sliding")
+def test_day5_model_free_cli_parsers(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bench",
+            "--solution",
+            "tiny_llm_ref",
+            "--loader",
+            "week2",
+            "--week2-checkpoint",
+            "swiglu",
+            "--model",
+            "qwen3-0.6b",
+            "--prefill-logits",
+            "last",
+        ],
+    )
+    bench_args = bench.parse_args()
+    bench.validate_args(bench_args)
+    assert bench_args.week2_checkpoint == "swiglu"
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "progression",
+            "--solution",
+            "ref",
+            "--suite",
+            "week2",
+            "--repeats",
+            "2",
+            "--variant",
+            "week2-rmsnorm",
+            "--variant",
+            "week2-rope",
+            "--variant",
+            "week2-swiglu",
+            "--prefill-logits",
+            "last",
+        ],
+    )
+    assert bench_course_progression.parse_args().variant == [
+        "week2-rmsnorm",
+        "week2-rope",
+        "week2-swiglu",
+    ]
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["profile", "--solution", "tiny_llm_ref", "--case", "swiglu:decode:128"],
+    )
+    assert profile_week2_kernels.parse_args().case == [
+        profile_week2_kernels.ProfileCase("swiglu", "decode", 128)
+    ]
+
+    capture = week2_gpudebug.build_parser().parse_args(
+        [
+            "capture",
+            "--solution",
+            "tiny_llm_ref",
+            "--model",
+            "qwen3-0.6b",
+            "--checkpoint",
+            "swiglu",
+            "--phase",
+            "decode",
+            "--tokens",
+            "128",
+            "--trace",
+            "trace.gputrace",
+            "--metadata",
+            "metadata.json",
+            "--manifest",
+            "manifest.json",
+        ]
+    )
+    assert capture.checkpoint == "swiglu"

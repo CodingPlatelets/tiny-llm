@@ -1,83 +1,146 @@
 # 🚧 Week 4: Build a Coding Agent
 
-> **Course status:** Week 4 is being published one checkpoint at a time. Days 1
-> through 9 are ready to learn and review. Additional capabilities will appear
-> only after their implementation, starter, and reviews are ready.
+Weeks 1 through 3 ended with a working inference path: render a conversation,
+run the model, and carry its KV cache into later decoding. Week 4 asks what has
+to surround that path before model text can act on a project.
 
-Weeks 1 through 3 built the inference path: tokenize a conversation, run the
-model, and manage the key/value cache that makes later decoding efficient.
-Week 4 puts that path inside a small coding-agent harness. The model proposes
-one structured action at a time; ordinary Python validates it, executes it
-through an explicit workspace boundary, returns the observation, and decides
-when the run must stop.
+The product you are building is one bounded coding-agent run:
 
-The goal is not broad autonomy. Each day adds one visible mechanism that you
-can inspect and test: bounded control flow, read-only tools, approved effects,
-receipts, checkpoints, context selection, steering, evaluation, prefix reuse,
-and bounded evidence retrieval.
+```text
+task -> model response -> validated action -> workspace observation
+     -> approved effect -> receipt -> checkpoint -> compacted view
+     -> visible steering -> observable evaluation
+     -> two isolated continuations -> explicit selection
+     -> bounded retrieval of oversized evidence
+```
 
-## The Nine-Day Progression
+Each arrow is a harness decision, not a model privilege. The model proposes one
+JSON action. Ordinary Python decides whether the action is well formed,
+enabled, approved, executed, retained, or refused.
 
-| Day | Question | Visible mechanism |
+## What Is Runnable Today
+
+The repository currently ships one **cumulative Day 9 declaration scaffold**.
+All Week 4 modules and exports are visible from Day 1, but later-day
+implementation surfaces remain out of scope until their chapter. Most are
+TODO stubs; Day 9 explicitly supplies one constructor-validation rule. This is
+not nine separately materialized starters.
+
+The deterministic learner checkpoint is cumulative within Week 4:
+`pdm run test --week 4 --day N` force-refreshes the supplied learner tests for
+Days 1 through N, then runs those files together. A later checkpoint therefore
+rechecks every earlier mechanism it builds on.
+
+After repository setup, start with the [Day 2 fixed fixture](week4-02-tools.md#inspect-the-supplied-fixture).
+It runs the reference loop offline in a temporary workspace and checks the
+approved Day 3 greeting edit, notes write and validation.
+
+The interactive `pdm run agent` command uses the Week 2 model,
+`generate_response()` and a fresh growing cache per response. Day 2 shows
+how to use a cached Qwen3 model with read-only access to the fixed sample.
+After all nine days are complete, `pdm run week4-capstone` exercises the
+deterministic flow through sessions, branches and bounded evidence.
+
+<a id="the-nine-day-progression"></a>
+
+## Five Modules, Nine Days
+
+The week teaches five ideas. Each is built over one or two days:
+
+| Module | What it teaches | Days |
 | --- | --- | --- |
-| [1](week4-01-agent-loop.md) | How does model text become one safe next step? | A validated JSON action protocol and bounded loop. |
-| [2](week4-02-tools.md) | How can the agent inspect a project? | A contained read-only workspace with listing and file reads. |
-| [3](week4-03-safe-editing.md) | How can it change and validate code deliberately? | Operator approval, exact edits and commands, and effect receipts. |
-| [4](week4-04-sessions.md) | Where can a run pause and resume? | One complete-observation checkpoint with model cache metadata. |
-| [5](week4-05-compaction.md) | How can older completed work use less context? | Receipt-backed deterministic compaction of completed interactions. |
-| [6](week4-06-steering.md) | How can an operator inspect and redirect a paused run? | A public status view and one visible steering message. |
-| [7](week4-07-evaluation.md) | How do we judge a run without grading hidden reasoning? | A deterministic report over declared observable outcomes. |
-| [8](week4-08-fork-steer-select.md) | How can two continuations reuse one inference prefix? | Dense tokenizer/KV-prefix reuse, isolated effects, and explicit selection. |
-| [9](week4-09-bound-tool-evidence.md) | How can a large tool result remain available without filling the prompt? | Content-addressed external bytes, bounded previews, and explicit range retrieval. |
+| **Control** | Turn model text into one validated action, and stop at a limit | 1 |
+| **Effects** | Read a workspace, then make approved edits and commands that leave receipts | 2, 3 |
+| **Sessions** | Pause after a complete observation, inspect it, steer it and resume | 4, 6 |
+| **Context** | Keep prompts small: compact completed work and move oversized evidence out of line | 5, 9 |
+| **Branches** | Judge a run by what it observably did, then run two continuations and pick one explicitly | 7, 8 |
 
-The sequence is cumulative. Later starters keep the earlier public surface, and
-later tests rely on the boundaries established before them. Work through the
-days in order even when one later mechanism is your main interest.
+Work through the days in number order. Each day's check reruns every earlier
+day, so the modules interleave: Day 6 steers the checkpoint you made on Day 4,
+and Day 8 chooses a branch using the report you built on Day 7.
+
+| Day | Module | Product pressure | Learner-owned mechanism | Evidence to inspect |
+| --- | --- | --- | --- | --- |
+| [1](week4-01-agent-loop.md) | Control | Model text is not yet a safe next step. | A validated JSON action protocol and bounded loop. | Parsed events, exact observations, and stop reasons. |
+| [2](week4-02-tools.md) | Effects | A fake workspace cannot inspect a project. | Contained directory listing and UTF-8 reads. | Listed paths, returned bytes, and recoverable errors. |
+| [3](week4-03-safe-editing.md) | Effects | A read-only agent cannot finish a coding task. | Approval, exact edits and commands, and effect receipts. | Changed bytes, validation status, and receipt facts. |
+| [4](week4-04-sessions.md) | Sessions | A stopped process loses its conversation/model position. | One complete-observation checkpoint and resume boundary. | Saved messages/cache metadata and no effect replay. |
+| [5](week4-05-compaction.md) | Context | Completed evidence consumes prompt space. | Receipt-backed deterministic compaction. | Tokens before/after, saved tokens, and unchanged receipts. |
+| [6](week4-06-steering.md) | Sessions | An operator needs a visible correction point. | Inspect, append one steering message, and resume. | Public status and message ordering. |
+| [7](week4-07-evaluation.md) | Branches | A final sentence is not proof. | A report over declared observable outcomes. | Named file/result/receipt checks. |
+| [8](week4-08-fork-steer-select.md) | Branches | Two continuations should not prefill one identical prefix twice. | Dense token/KV-prefix reuse, isolated effects, and explicit selection. | Prefix offsets, avoided logical prefill, branch-local facts, and reports. |
+| [9](week4-09-bound-tool-evidence.md) | Context | A large result should not fill every later prompt. | Content-addressed bytes, bounded previews, and exact range retrieval. | Artifact size/digest, omitted interval, and returned range. |
+
+The mechanisms compose in that order. After Day 9, the
+[live walkthrough](week4-live-walkthrough.md) runs all five modules with a
+cached Qwen3-4B on the Week 2 engine. The supplied deterministic
+capstone is the orchestration shell that exercises those completed APIs
+together; it does not replace the mechanisms you implement here.
 
 ## Prerequisites and Environment
 
-Complete the repository setup and Weeks 1 through 3 first. Day 8 directly uses
-the course tokenizer, model, and dense KV cache; the earlier Week 4 days also
-assume you recognize the model-generation boundary those weeks established.
+Complete repository setup and Weeks 1 through 3 first. Day 8 directly uses the
+course tokenizer, model, and dense KV cache. The other deterministic Week 4
+tests use scripted models and temporary workspaces, so they need no model
+download.
 
-The supported environment is macOS on Apple Silicon with the project
-dependencies installed. The deterministic Week 4 learner tests use scripted
-models and temporary workspaces, so they do not need model downloads. The
-chapters that include real-model walkthroughs label them as manual and
-nondeterministic; uncached runs additionally need network access, disk space,
-and enough Apple unified memory for the selected MLX weights.
+The supported native environment is macOS on Apple Silicon with the project
+dependencies installed. The interactive fixture uses a locally cached Qwen3
+model. Download the weights during setup and budget disk space and unified
+memory for the chosen size. Use disposable workspaces with public fixture
+data for manual runs. Tool observations become model input, and Day 3 can
+enable approved file effects and exact commands.
 
-Use only disposable workspaces with no secrets. Read observations become model
-input, and later days can enable file changes and an exact allowlisted command.
+## Work Through One Chapter
 
-## How to Use This Week
+For Day N:
 
-For each day:
+1. Read what the final scaffold already declares and which TODO bodies belong
+   to this day. Ignore future modules even though their declarations are
+   visible.
+2. Predict the named action, count, range, or stop reason before running the
+   focused scenario when the chapter asks for one.
+3. Run the cumulative learner checkpoint:
 
-1. Read its teaching boundary and public starter surface.
-2. Run the day-specific learner command to see the expected failures.
-3. Implement only that day's numbered tasks in `src/tiny_llm/agent/`.
-4. Rerun the same cumulative checkpoint until it is green.
-5. Inspect the recorded events, files, receipts, reports, or cache facts named
-   by the chapter instead of trusting a final model sentence alone.
+   ```bash
+   pdm run test --week 4 --day N
+   ```
 
-The day chapters contain the exact commands and checkpoints. Course maintainers
-can use the corresponding reference command without copying a learner test.
-Optional real-model walkthroughs come after the deterministic checkpoint; they
-are exploration, not a replacement for reproducible course-code evidence.
+   For Week 4, this command force-refreshes the learner tests for Days 1
+   through N from the supplied checkpoints, then runs all of them in one
+   pytest invocation. Keep your implementation in `src/`; do not modify a
+   copied test because the next run replaces it.
+4. Implement only the files and relationships named by that chapter.
+5. Rerun the checkpoint and inspect the artifact that can falsify your
+   prediction: events, files, receipts, checkpoints, reports, cache offsets, or
+   artifact bytes.
+6. After Day 9 is green, run the composed product witness:
 
-## The Cumulative Learning Arc
+   ```bash
+   pdm run week4-capstone
+   ```
 
-Days 1 through 3 establish the ordinary agent cycle: propose, validate,
-observe, approve effects, and record evidence. Days 4 through 6 show how the
-harness can pause, reduce older context, and add an operator instruction while
-preserving completed work. Day 7 evaluates observable outcomes. Day 8 reconnects
-that control path to the tokenizer and KV cache from Weeks 1 through 3. Day 9
-keeps oversized results verifiable while exposing only a bounded view to the
-model.
+   Inspect its sorted JSON sections for compaction, both branches, the selected
+   branch, and the externalized artifact range.
 
-By the end, you can explain both sides of the boundary: what the model sees and
-proposes, and what the harness validates, executes, retains, or refuses.
+Course maintainers can run the corresponding day-local `test-refsol` command
+without copying learner tests. Optional model walkthroughs come after the
+deterministic checkpoint; they are exploration, not correctness evidence.
+
+## Read the Metrics as Accounting
+
+Week 4 exposes three kinds of useful counts:
+
+- Day 5: transcript tokens before and after compaction;
+- Day 8: reused prefix tokens, layer offsets, and avoided-prefill tokens; and
+- Day 9: complete artifact bytes, model-visible bytes, and returned range
+  bytes.
+
+These values prove identity and logical-work accounting inside the teaching
+mechanisms. They do not establish wall-clock speedup, throughput, model
+quality, memory-capacity gain, or a universal policy. A manual cached-Qwen run
+may record the model ID, cache state, device, and observed actions, but its
+choices remain nondeterministic and non-comparative.
 
 ## Week Boundary
 
@@ -87,9 +150,5 @@ transaction system, distributed scheduler, session tree, hidden grader,
 semantic-perfect memory, network artifact service, or production serving
 framework. Completed effects are never presented as rewound, and a model's
 final prose is never treated as proof by itself.
-
-Each day states its narrower limits where they matter. Keep later or
-production-scale APIs out of the starter unless a chapter explicitly teaches
-them.
 
 {{#include copyright.md}}

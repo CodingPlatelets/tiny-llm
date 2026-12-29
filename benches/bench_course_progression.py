@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -10,6 +11,8 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+from benches.bench_request_metrics import PEAK_MLX_SCOPE, REQUEST_ELAPSED_SCOPE
 
 
 @dataclass(frozen=True)
@@ -26,6 +29,7 @@ class Throughput:
     prefill: float
     decode: float
     output: float
+    peak_mlx_bytes: int | float | None = None
 
 
 WEEK1_VARIANT = Variant("week1", "Week 1 readable", "ref", "week1")
@@ -41,59 +45,66 @@ WEEK2_VARIANTS = (
     WEEK1_VARIANT,
     Variant(
         "week2-kv-cache",
-        "2.1 KV cache",
+        "2.1 Reuse the prefix",
         "ref",
         "week2",
         ("--week2-checkpoint", "kv-cache"),
     ),
     Variant(
+        "week2-packed-weights",
+        "2.2 Keep W4 packed",
+        "ref",
+        "week2",
+        ("--week2-checkpoint", "packed-weights"),
+    ),
+    Variant(
         "week2-quantized-matvec",
-        "2.3 Quantized matvec",
+        "2.3 Decode matvec",
         "ref",
         "week2",
         ("--week2-checkpoint", "quantized-matvec"),
     ),
     Variant(
+        "week2-simd-matmul",
+        "2.4 SIMD matrix prefill",
+        "ref",
+        "week2",
+        ("--week2-checkpoint", "simd-matmul"),
+    ),
+    Variant(
         "week2-rmsnorm",
-        "2.4 Fast RMSNorm",
+        "2.5 Compact RMSNorm",
         "ref",
         "week2",
         ("--week2-checkpoint", "rmsnorm"),
     ),
     Variant(
         "week2-rope",
-        "2.4 + Fast RoPE",
+        "2.5 + Compact RoPE",
         "ref",
         "week2",
         ("--week2-checkpoint", "rope"),
     ),
     Variant(
         "week2-swiglu",
-        "2.4 + Fused SwiGLU",
+        "2.5 + Compact SwiGLU",
         "ref",
         "week2",
         ("--week2-checkpoint", "swiglu"),
     ),
     Variant(
-        "week2-decode-attention",
-        "2.5 Decode attention",
+        "week2-tiled-prefill",
+        "2.6 Tiled dense prefill attention",
         "ref",
         "week2",
-        ("--week2-checkpoint", "decode-attention"),
+        ("--week2-checkpoint", "tiled-prefill"),
     ),
     Variant(
-        "week2-simd-matmul",
-        "2.6 SIMD matrix prefill",
+        "week2-selected",
+        "2.6 + Run the selected inference engine",
         "ref",
         "week2",
-        ("--week2-checkpoint", "simd-matmul"),
-    ),
-    Variant(
-        "week2-split-k",
-        "2.7 Split-K prefill",
-        "ref",
-        "week2",
-        ("--week2-checkpoint", "split-k"),
+        ("--week2-checkpoint", "selected"),
     ),
     MLX_VARIANT,
 )
@@ -116,8 +127,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--solution",
         choices=("ref", "tiny_llm"),
-        default="ref",
-        help="benchmark the reference or student course checkpoints",
+        required=True,
+        help="benchmark the reference or learner course checkpoints explicitly",
     )
     parser.add_argument(
         "--suite",
@@ -153,7 +164,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--variant",
         action="append",
-        choices=tuple(VARIANTS_BY_KEY),
+        choices=(*VARIANTS_BY_KEY, "week2-capacity-cache"),
         help="run only this checkpoint; repeat the option to select several",
     )
     parser.add_argument(
@@ -183,6 +194,11 @@ def parse_args() -> argparse.Namespace:
         parser.error("--repeats must be positive")
     if args.cooldown_seconds < 0:
         parser.error("--cooldown-seconds must be non-negative")
+    if args.variant:
+        args.variant = [
+            "week2-kv-cache" if key == "week2-capacity-cache" else key
+            for key in args.variant
+        ]
     if args.variant:
         suite_variants = WEEK2_VARIANTS if args.suite == "week2" else COURSE_VARIANTS
         suite_keys = {variant.key for variant in suite_variants}
@@ -221,10 +237,12 @@ def parse_throughput(output: str) -> Throughput:
     missing = {"prefill", "decode", "output"} - metrics.keys()
     if missing:
         raise ValueError(f"benchmark output is missing metrics: {sorted(missing)}")
+    peak = re.search(r"^Peak MLX allocation bytes: ([0-9]+)$", output, re.MULTILINE)
     return Throughput(
         prefill=metrics["prefill"],
         decode=metrics["decode"],
         output=metrics["output"],
+        peak_mlx_bytes=int(peak.group(1)) if peak else None,
     )
 
 
@@ -297,6 +315,11 @@ def median_throughput(samples: list[Throughput]) -> Throughput:
         prefill=statistics.median(sample.prefill for sample in samples),
         decode=statistics.median(sample.decode for sample in samples),
         output=statistics.median(sample.output for sample in samples),
+        peak_mlx_bytes=(
+            statistics.median(sample.peak_mlx_bytes for sample in samples)
+            if all(sample.peak_mlx_bytes is not None for sample in samples)
+            else None
+        ),
     )
 
 
@@ -351,9 +374,21 @@ def collect_source_metadata(root: Path) -> dict:
         text=True,
     ).stdout
     return {
-        "git_commit": commit,
-        "git_tracked_dirty": bool(tracked_status),
+        "commit": commit,
+        "tree": subprocess.run(
+            ["git", "rev-parse", "HEAD^{tree}"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip(),
+        "tracked_dirty": bool(tracked_status),
     }
+
+
+def canonical_hash(value: object) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(payload).hexdigest()
 
 
 def relative_to(value: float, baseline: float) -> str:
@@ -383,24 +418,33 @@ def print_table(
     print()
     print(
         "| Checkpoint | Prefill tok/s | vs Week 1 | vs MLX | "
-        "Decode tok/s | vs Week 1 | vs MLX |"
+        "Decode tok/s | vs Week 1 | vs MLX | Peak MLX MiB |"
     )
-    print("|---|---:|---:|---:|---:|---:|---:|")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|")
     for variant in variants:
         result = medians[variant.key]
         prefill_week1 = relative_to(result.prefill, week1.prefill) if week1 else "n/a"
         prefill_mlx = gap_to(result.prefill, mlx.prefill) if mlx else "n/a"
         decode_week1 = relative_to(result.decode, week1.decode) if week1 else "n/a"
         decode_mlx = gap_to(result.decode, mlx.decode) if mlx else "n/a"
+        peak_mib = (
+            f"{result.peak_mlx_bytes / (1024 * 1024):.2f}"
+            if result.peak_mlx_bytes is not None
+            else "missing"
+        )
         print(
             f"| {variant.label} | {result.prefill:.2f} | {prefill_week1} | "
             f"{prefill_mlx} | {result.decode:.2f} | {decode_week1} | "
-            f"{decode_mlx} |"
+            f"{decode_mlx} | {peak_mib} |"
         )
 
 
 def main() -> None:
     args = parse_args()
+    if args.json_output is not None and (
+        args.json_output.exists() or args.json_output.is_symlink()
+    ):
+        raise FileExistsError(f"refusing to overwrite {args.json_output}")
     root = Path(__file__).resolve().parents[1]
     host = collect_host_metadata()
     variants = [VARIANTS_BY_KEY[key] for key in args.variant]
@@ -439,11 +483,27 @@ def main() -> None:
         variant.key: median_throughput(samples[variant.key]) for variant in variants
     }
     print_table(variants, medians)
+    print(f"Peak MLX allocation scope: {PEAK_MLX_SCOPE}")
 
     if args.json_output:
+        workload = {
+            "model": args.model,
+            "input_tokens": args.input_len,
+            "output_tokens": args.output_len,
+            "seed": args.seed,
+            "prompt_rule": "synthetic-token-ids",
+            "prefill_logits": args.prefill_logits,
+            "warmup": args.warmup,
+            "repeats": args.repeats,
+            "request_elapsed_scope": REQUEST_ELAPSED_SCOPE,
+        }
         payload = {
+            "schema_version": 3,
+            "peak_mlx_scope": PEAK_MLX_SCOPE,
             "source": collect_source_metadata(root),
             "host": host,
+            "workload": workload,
+            "workload_id": canonical_hash(workload),
             "configuration": {
                 "model": args.model,
                 "solution": args.solution,
